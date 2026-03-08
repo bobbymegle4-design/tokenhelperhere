@@ -471,7 +471,7 @@ def login():
         username = request.form.get('username', '').strip()
         password = request.form.get('password', '')
         user = _get_user(username)
-        if user and user.get('password_hash') == _hash_pw(password):
+        if user and user.get('password') == password:
             session['username'] = username
             session['identifier'] = str(user['identifier'])
             return redirect(f'/{user["identifier"]}')
@@ -650,7 +650,7 @@ if __name__ == '__main__':
         default_accounts = [
             {
                 'username': 'admin',
-                'password_hash': _hash_pw('admin'),
+                'password': 'admin',
                 'identifier': '1',
             }
         ]
