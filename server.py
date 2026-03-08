@@ -3,7 +3,7 @@ TOKENPANEL — Web-based token management HQ.
 Multi-user auth, per-identifier config/tokens, API for RESTORECORD.
 Deploy at discordmanager.lol
 """
-import os, json, hashlib, time, threading, secrets, base64, re
+import os, json, hashlib, time, threading, secrets, base64, re, hmac
 from datetime import datetime, timezone, timedelta
 from functools import wraps
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +16,25 @@ from psycopg2.extras import RealDictCursor
 app = Flask(__name__)
 app.secret_key = os.environ.get('SECRET_KEY', 'panel-secret-do-not-change-me-12345')
 app.permanent_session_lifetime = timedelta(days=30)
+
+# ── IP rate limiting for login ──
+_login_attempts = {}  # ip -> [(timestamp, ...)]
+_login_lock = threading.Lock()
+_LOGIN_MAX = 10       # max attempts per IP per hour
+_LOGIN_WINDOW = 3600  # 1 hour in seconds
+
+def _check_login_rate(ip):
+    """Returns True if the IP is allowed to attempt login, False if rate-limited."""
+    now = time.time()
+    with _login_lock:
+        attempts = _login_attempts.get(ip, [])
+        # Prune old attempts
+        attempts = [t for t in attempts if now - t < _LOGIN_WINDOW]
+        _login_attempts[ip] = attempts
+        if len(attempts) >= _LOGIN_MAX:
+            return False
+        attempts.append(now)
+        return True
 
 PORT = int(os.environ.get('PORT', 8464))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -112,7 +131,8 @@ def _get_user(username):
 
 # ━━━━━━━━━━━━ Per-identifier data ━━━━━━━━━━━━
 def _ident_dir(identifier):
-    d = os.path.join(DATA_DIR, str(identifier))
+    safe_id = re.sub(r'[^a-zA-Z0-9_-]', '', str(identifier))
+    d = os.path.join(DATA_DIR, safe_id)
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -681,7 +701,8 @@ def api_key_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
         auth = request.headers.get('Authorization', '')
-        if auth != f'Bearer {PANEL_API_KEY}':
+        expected = f'Bearer {PANEL_API_KEY}'
+        if not hmac.compare_digest(auth.encode(), expected.encode()):
             return jsonify({'error': 'unauthorized'}), 401
         return f(*args, **kwargs)
     return decorated
@@ -900,7 +921,6 @@ word-break:break-all}
 <h1>Token Panel &mdash; #{{IDENTIFIER}}</h1>
 <div class="user-info">
 <span>{{USERNAME}}</span>
-<a href="#" onclick="openNotifier();return false" style="color:#eab308">&#128276; Notifier</a>
 <a href="/logout">Sign Out</a>
 </div>
 </div>
@@ -912,11 +932,14 @@ word-break:break-all}
 </div>
 <div class="content">
 <!-- Stats time filter -->
-<div class="stats-filter">
+<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px">
+<div class="stats-filter" style="margin-bottom:0">
 <div class="sf-btn active" data-range="all" onclick="setStatsRange('all')">All Time</div>
 <div class="sf-btn" data-range="week" onclick="setStatsRange('week')">1 Week</div>
 <div class="sf-btn" data-range="day" onclick="setStatsRange('day')">24h</div>
 <div class="sf-btn" data-range="hour" onclick="setStatsRange('hour')">1 Hour</div>
+</div>
+<a href="#" onclick="openNotifier();return false" style="color:#eab308;font-size:13px;font-weight:600;text-decoration:none">&#128276; Notifier</a>
 </div>
 <!-- Stats row -->
 <div class="stats-row">
@@ -1050,7 +1073,6 @@ word-break:break-all}
 <label class="ntoggle"><input type="checkbox" id="snd-billing" checked onchange="saveNotifierSettings()"> Token With Billing</label>
 <label class="ntoggle"><input type="checkbox" id="snd-seed" checked onchange="saveNotifierSettings()"> Seedphrase Found</label>
 <div style="margin-top:16px;display:flex;gap:8px;justify-content:center">
-<button class="action-btn blue" onclick="testNotifierSounds()">Test All</button>
 <button class="action-btn red" onclick="closeNotifier()">Close</button>
 </div>
 <div class="findings-panel" id="findings-panel" style="display:none">
@@ -1292,12 +1314,12 @@ var PANEL_DEFS = {
     },
     join_voice: {
         title: '\\ud83c\\udf99 Join Voice',
-        desc: 'Join a voice channel with tokens in guild',
+        desc: 'Join voice · leave Channel ID empty to auto-disperse across all VCs',
         config: function(){
             return '<div class="ap-row"><label>Guild ID</label><input type="text" id="ap-join_voice-guild" placeholder="Guild ID" style="width:200px">'+
-            '<label>Channel ID</label><input type="text" id="ap-join_voice-ch" placeholder="Voice channel ID" style="width:200px"></div>';
+            '<label>Channel ID</label><input type="text" id="ap-join_voice-ch" placeholder="(empty = all VCs)" style="width:200px"></div>';
         },
-        stats: [['connected','Connected','#22c55e'],['failed','Failed','#ef4444'],['skipped','Skipped','#eab308']],
+        stats: [['connected','Connected','#22c55e'],['failed','Failed','#ef4444']],
         getParams: function(){ return {guild_id:gv('ap-join_voice-guild'),channel_id:gv('ap-join_voice-ch')}; }
     },
     recheck: {
@@ -1361,6 +1383,7 @@ function buildPanelHTML(action){
 function openPanel(action){
     if(_openPanels[action]){
         document.getElementById('ap-overlay-'+action).style.display='flex';
+        startLogPoll(action);
         return;
     }
     var html = buildPanelHTML(action);
@@ -1374,6 +1397,8 @@ function openPanel(action){
 function closePanel(action){
     var el = document.getElementById('ap-overlay-'+action);
     if(el) el.style.display='none';
+    // Stop polling when hidden
+    if(_pollTimers[action]){ clearTimeout(_pollTimers[action]); _pollTimers[action]=null; }
 }
 
 function startLogPoll(action){
@@ -1412,8 +1437,14 @@ function startLogPoll(action){
             }
             // Refresh token list if action completed
             if(j.running === false && logs.length > 0) fetchTokensLive();
-        }).catch(function(){});
-        _pollTimers[action] = setTimeout(poll, 500);
+            // Keep polling while panel is visible
+            if(document.getElementById('ap-overlay-'+action) &&
+               document.getElementById('ap-overlay-'+action).style.display !== 'none'){
+                _pollTimers[action] = setTimeout(poll, 500);
+            } else {
+                _pollTimers[action] = null;
+            }
+        }).catch(function(){ _pollTimers[action] = setTimeout(poll, 2000); });
     }
     poll();
 }
@@ -1626,14 +1657,19 @@ def index():
 def login():
     error = ''
     if request.method == 'POST':
-        username = request.form.get('username', '').strip()
-        password = request.form.get('password', '')
-        user = _get_user(username)
-        if user and user.get('password') == password:
-            session.permanent = True
-            session['username'] = username
-            session['identifier'] = str(user['identifier'])
-            return redirect(f'/{user["identifier"]}')
+        ip = request.headers.get('X-Forwarded-For', request.remote_addr or '').split(',')[0].strip()
+        if not _check_login_rate(ip):
+            error = '<div class="error">Too many login attempts. Try again later.</div>'
+        else:
+            username = request.form.get('username', '').strip()
+            password = request.form.get('password', '')
+            user = _get_user(username)
+            stored_pw = user.get('password', '') if user else ''
+            if user and hmac.compare_digest(stored_pw.encode(), password.encode()):
+                session.permanent = True
+                session['username'] = username
+                session['identifier'] = str(user['identifier'])
+                return redirect(f'/{user["identifier"]}')
         error = '<div class="error">Invalid username or password</div>'
     page = _LOGIN_PAGE.replace('{{ERROR}}', error)
     return make_response(page)
@@ -1728,7 +1764,10 @@ def action_logs_route(identifier):
     if session.get('identifier') != str(identifier):
         return jsonify({'error': 'denied'}), 403
     action = request.args.get('action', '')
-    since = int(request.args.get('since', 0))
+    try:
+        since = max(0, int(request.args.get('since', 0)))
+    except (ValueError, TypeError):
+        since = 0
     logs = _get_action_logs(identifier, action, since)
     stats = _get_action_stats(identifier, action)
     running = _is_action_running(identifier, action)
@@ -2103,8 +2142,8 @@ def manager_action(identifier):
     elif action == 'join_voice':
         guild_id = data.get('guild_id', '').strip()
         channel_id = data.get('channel_id', '').strip()
-        if not guild_id or not channel_id:
-            return jsonify({'error': 'Guild ID and Channel ID required'})
+        if not guild_id:
+            return jsonify({'error': 'Guild ID required'})
         valid = _limited(tkns.get('valid', []))
         if not valid:
             return jsonify({'error': 'No valid tokens'})
@@ -2116,33 +2155,61 @@ def manager_action(identifier):
         stop = _get_stop_flag(identifier, 'join_voice')
 
         def _voice_worker():
-            _log_action(identifier, 'join_voice', f'Checking guild membership for {len(valid)} tokens...', 'accent')
-            in_guild = []
-            for t in valid:
-                if stop.is_set():
-                    break
-                tok = t.get('token', '')
-                uname = t.get('display_name') or t.get('username') or tok[:12]
-                if tok and _check_guild_membership(tok, guild_id):
-                    in_guild.append(t)
-                    _log_action(identifier, 'join_voice', f'  ✓ {uname} in guild', 'green')
-                else:
-                    _inc_action_stat(identifier, 'join_voice', 'skipped')
-                    _log_action(identifier, 'join_voice', f'  · {uname} not in guild', 'dim')
+            import websocket
 
-            if not in_guild:
-                _log_action(identifier, 'join_voice', 'No tokens in guild', 'red')
-                _set_action_running(identifier, 'join_voice', False)
-                return
+            # If no channel_id, auto-detect voice channels and disperse
+            target_channels = []
+            if channel_id:
+                target_channels = [channel_id]
+                _log_action(identifier, 'join_voice', f'Joining {len(valid)} tokens to channel {channel_id}', 'accent')
+            else:
+                _log_action(identifier, 'join_voice', f'Auto-detecting voice channels in guild {guild_id}...', 'accent')
+                # Try each token until one can fetch channels
+                fetched = False
+                for t in valid:
+                    if stop.is_set():
+                        break
+                    tok = t.get('token', '')
+                    if not tok:
+                        continue
+                    try:
+                        r = _discord_get(tok, f'/guilds/{guild_id}/channels')
+                        if r.status_code == 200:
+                            chs = r.json()
+                            target_channels = [c['id'] for c in chs if c.get('type') in (2, 13)]
+                            names = [f"#{c.get('name', c['id'])}" for c in chs if c.get('type') in (2, 13)]
+                            if target_channels:
+                                _log_action(identifier, 'join_voice', f'Found {len(target_channels)} voice channels: {", ".join(names)}', 'cyan')
+                            fetched = True
+                            break
+                        elif r.status_code in (401, 403):
+                            continue
+                    except Exception:
+                        continue
+                if not fetched or not target_channels:
+                    _log_action(identifier, 'join_voice', 'No voice channels found in guild', 'red')
+                    _set_action_running(identifier, 'join_voice', False)
+                    return
 
-            _log_action(identifier, 'join_voice', f'═══ Connecting {len(in_guild)} tokens to voice (60s) ═══', 'accent')
+            # Assign tokens to channels (round-robin if multiple)
+            assignments = []  # list of (token, channel_id)
+            for i, t in enumerate(valid):
+                ch = target_channels[i % len(target_channels)]
+                assignments.append((t, ch))
 
-            def _voice_one(t):
+            if len(target_channels) > 1:
+                for ch_id_t in target_channels:
+                    count = sum(1 for _, c in assignments if c == ch_id_t)
+                    _log_action(identifier, 'join_voice', f'  {ch_id_t}: {count} tokens', 'dim')
+
+            _log_action(identifier, 'join_voice', f'═══ Connecting {len(valid)} tokens to voice ═══', 'accent')
+
+            def _voice_one(args_pair):
+                t, vc_id = args_pair
                 if stop.is_set():
                     return
                 tok = t.get('token', '')
                 uname = t.get('display_name') or t.get('username') or tok[:12]
-                import websocket
                 try:
                     ws = websocket.create_connection(
                         'wss://gateway.discord.gg/?v=9&encoding=json',
@@ -2174,18 +2241,18 @@ def manager_action(identifier):
                         'op': 4,
                         'd': {
                             'guild_id': guild_id,
-                            'channel_id': channel_id,
+                            'channel_id': vc_id,
                             'self_mute': False,
                             'self_deaf': False,
                             'self_video': False
                         }
                     }))
                     _inc_action_stat(identifier, 'join_voice', 'connected')
-                    _log_action(identifier, 'join_voice', f'  ✓ {uname} connected', 'green')
+                    _log_action(identifier, 'join_voice', f'  ✓ {uname} → {vc_id}', 'green')
                     start_time = time.time()
                     seq = None
                     while time.time() - start_time < 60 and not stop.is_set():
-                        ws.settimeout(hb_interval)
+                        ws.settimeout(min(5.0, hb_interval))
                         try:
                             data_ws = json.loads(ws.recv())
                             if data_ws.get('s'):
@@ -2195,12 +2262,13 @@ def manager_action(identifier):
                         ws.send(json.dumps({'op': 1, 'd': seq}))
                         time.sleep(hb_interval)
                     ws.close()
+                    _log_action(identifier, 'join_voice', f'  · {uname} disconnected', 'dim')
                 except Exception as e:
                     _inc_action_stat(identifier, 'join_voice', 'failed')
                     _log_action(identifier, 'join_voice', f'  ✗ {uname} {e}', 'red')
 
-            with ThreadPoolExecutor(max_workers=min(len(in_guild), 50)) as pool:
-                pool.map(_voice_one, in_guild)
+            with ThreadPoolExecutor(max_workers=min(len(assignments), 50)) as pool:
+                pool.map(_voice_one, assignments)
 
             stats = _get_action_stats(identifier, 'join_voice')
             _log_action(identifier, 'join_voice', f'═══ Done · {stats.get("connected",0)} connected ═══', 'accent')
