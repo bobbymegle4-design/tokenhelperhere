@@ -3425,144 +3425,173 @@ def manager_action(identifier):
             _log_action(identifier, 'join_voice', f'═══ Connecting {len(valid)} tokens ═══', 'accent')
 
             def _connect_one(t, idx, vc_id):
-                """Connect one token — mirrors data_hub.py _connect_one_to exactly."""
+                """Connect one token to VC with automatic reconnect on disconnect."""
                 tok = t.get('token', '')
                 uname = t.get('display_name') or t.get('username') or tok[:12]
+                backoff = 5
+                max_backoff = 120
+                was_connected = False
 
-                if stop.is_set():
-                    return
+                while not stop.is_set():
+                    ws = None
+                    try:
+                        # Evict old connection for this token
+                        with _voice_ws_lock:
+                            ws_map = _voice_ws_registry.get(vkey, {})
+                            old = ws_map.pop(tok, None)
+                        if old:
+                            try: old.close()
+                            except: pass
 
-                # Evict old connection for this token
-                with _voice_ws_lock:
-                    ws_map = _voice_ws_registry.get(vkey, {})
-                    old = ws_map.pop(tok, None)
-                if old:
-                    try: old.close()
-                    except: pass
+                        ws = ws_lib.create_connection(
+                            'wss://gateway.discord.gg/?v=9&encoding=json',
+                            header=[f'User-Agent: {_UA}', 'Origin: https://discord.com'],
+                            timeout=30
+                        )
+                        hello = _recv_json(ws, deadline=time.time() + 15)
+                        hb = hello.get('d', {}).get('heartbeat_interval', 41250) / 1000
 
-                try:
-                    ws = ws_lib.create_connection(
-                        'wss://gateway.discord.gg/?v=9&encoding=json',
-                        header=[f'User-Agent: {_UA}', 'Origin: https://discord.com'],
-                        timeout=30
-                    )
-                    hello = _recv_json(ws, deadline=time.time() + 15)
-                    hb = hello.get('d', {}).get('heartbeat_interval', 41250) / 1000
+                        ws.send(json.dumps({'op': 2, 'd': {
+                            'token': tok, 'capabilities': 30717,
+                            'properties': {
+                                'os': 'Windows', 'browser': 'Chrome', 'device': '',
+                                'system_locale': 'en-US', 'browser_user_agent': _UA,
+                                'browser_version': '136.0.0.0', 'os_version': '10',
+                                'release_channel': 'stable', 'client_build_number': 368827
+                            },
+                            'presence': {'status': 'online', 'since': 0, 'activities': [], 'afk': False},
+                            'compress': False
+                        }}))
 
-                    ws.send(json.dumps({'op': 2, 'd': {
-                        'token': tok, 'capabilities': 30717,
-                        'properties': {
-                            'os': 'Windows', 'browser': 'Chrome', 'device': '',
-                            'system_locale': 'en-US', 'browser_user_agent': _UA,
-                            'browser_version': '136.0.0.0', 'os_version': '10',
-                            'release_channel': 'stable', 'client_build_number': 368827
-                        },
-                        'presence': {'status': 'online', 'since': 0, 'activities': [], 'afk': False},
-                        'compress': False
-                    }}))
-
-                    # Wait for READY
-                    seq = None
-                    deadline_r = time.time() + 20
-                    ready = False
-                    while time.time() < deadline_r and not stop.is_set():
-                        d = _recv_json(ws, deadline=deadline_r)
-                        if d.get('s') is not None: seq = d['s']
-                        if d.get('t') == 'READY':
-                            ready = True
-                            break
-                    if stop.is_set():
-                        ws.close()
-                        return
-                    if not ready:
-                        ws.close()
-                        _inc_action_stat(identifier, 'join_voice', 'failed')
-                        _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} READY timeout', 'red')
-                        return
-
-                    # Voice state update (op 4)
-                    ws.send(json.dumps({'op': 4, 'd': {
-                        'guild_id': guild_id, 'channel_id': vc_id,
-                        'self_mute': False, 'self_deaf': False, 'self_video': False
-                    }}))
-
-                    # Wait for VOICE_STATE_UPDATE confirming channel_id
-                    deadline_v = time.time() + 15
-                    joined = False
-                    while time.time() < deadline_v and not stop.is_set():
-                        d = _recv_json(ws, deadline=deadline_v)
-                        if d.get('s') is not None: seq = d['s']
-                        if d.get('t') == 'VOICE_STATE_UPDATE':
-                            vd = d.get('d', {})
-                            if str(vd.get('channel_id')) == str(vc_id):
-                                joined = True
-                                break
-                        if d.get('op') in (7, 9):
-                            ws.close()
-                            _inc_action_stat(identifier, 'join_voice', 'failed')
-                            _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} kicked/invalidated', 'red')
-                            return
-                    if stop.is_set():
-                        ws.close()
-                        return
-
-                    if not joined:
-                        ws.close()
-                        _inc_action_stat(identifier, 'join_voice', 'failed')
-                        _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} VC join not confirmed', 'red')
-                        return
-
-                    with _voice_ws_lock:
-                        ws_map = _voice_ws_registry.get(vkey, {})
-                        ws_map[tok] = ws
-                    _inc_action_stat(identifier, 'join_voice', 'connected')
-                    _log_action(identifier, 'join_voice', f'  [{idx}] ✓ {uname} in VC ({vc_id})', 'green')
-
-                    # Heartbeat loop — keep alive until stop
-                    next_hb = time.time() + hb
-                    while not stop.is_set():
-                        try:
-                            now = time.time()
-                            if now >= next_hb:
-                                ws.send(json.dumps({'op': 1, 'd': seq}))
-                                next_hb = now + hb
-                            ws.settimeout(min(5.0, max(0.5, next_hb - time.time())))
-                            try:
-                                raw = ws.recv()
-                            except Exception as recv_err:
-                                err_s = str(recv_err).lower()
-                                if 'timed out' in err_s or 'timeout' in err_s:
-                                    continue
-                                raise
-                            if not raw:
-                                continue
-                            try:
-                                d = json.loads(raw)
-                            except (json.JSONDecodeError, ValueError):
-                                continue
+                        # Wait for READY
+                        seq = None
+                        deadline_r = time.time() + 20
+                        ready = False
+                        while time.time() < deadline_r and not stop.is_set():
+                            d = _recv_json(ws, deadline=deadline_r)
                             if d.get('s') is not None: seq = d['s']
-                            if d.get('op') == 1:
-                                ws.send(json.dumps({'op': 1, 'd': seq}))
-                                next_hb = time.time() + hb
-                            elif d.get('op') in (7, 9):
+                            if d.get('t') == 'READY':
+                                ready = True
                                 break
-                        except:
-                            break
+                        if stop.is_set():
+                            try: ws.close()
+                            except: pass
+                            return
+                        if not ready:
+                            try: ws.close()
+                            except: pass
+                            if not was_connected:
+                                _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} READY timeout, retrying in {backoff}s...', 'red')
+                            stop.wait(backoff)
+                            backoff = min(backoff * 2, max_backoff)
+                            continue
 
-                    with _voice_ws_lock:
-                        ws_map = _voice_ws_registry.get(vkey, {})
-                        ws_map.pop(tok, None)
-                    try: ws.close()
-                    except: pass
-                    _log_action(identifier, 'join_voice', f'  [{idx}] · {uname} disconnected', 'dim')
+                        # Voice state update (op 4)
+                        ws.send(json.dumps({'op': 4, 'd': {
+                            'guild_id': guild_id, 'channel_id': vc_id,
+                            'self_mute': False, 'self_deaf': False, 'self_video': False
+                        }}))
 
-                except Exception as e:
-                    if stop.is_set():
+                        # Wait for VOICE_STATE_UPDATE confirming channel_id
+                        deadline_v = time.time() + 15
+                        joined = False
+                        while time.time() < deadline_v and not stop.is_set():
+                            d = _recv_json(ws, deadline=deadline_v)
+                            if d.get('s') is not None: seq = d['s']
+                            if d.get('t') == 'VOICE_STATE_UPDATE':
+                                vd = d.get('d', {})
+                                if str(vd.get('channel_id')) == str(vc_id):
+                                    joined = True
+                                    break
+                            if d.get('op') in (7, 9):
+                                break
+                        if stop.is_set():
+                            try: ws.close()
+                            except: pass
+                            return
+
+                        if not joined:
+                            try: ws.close()
+                            except: pass
+                            if not was_connected:
+                                _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} VC join not confirmed, retrying in {backoff}s...', 'red')
+                            stop.wait(backoff)
+                            backoff = min(backoff * 2, max_backoff)
+                            continue
+
+                        with _voice_ws_lock:
+                            ws_map = _voice_ws_registry.get(vkey, {})
+                            ws_map[tok] = ws
+                        if not was_connected:
+                            _inc_action_stat(identifier, 'join_voice', 'connected')
+                            _log_action(identifier, 'join_voice', f'  [{idx}] ✓ {uname} in VC ({vc_id})', 'green')
+                        else:
+                            _log_action(identifier, 'join_voice', f'  [{idx}] ↻ {uname} reconnected to VC ({vc_id})', 'green')
+                        was_connected = True
+                        backoff = 5  # reset backoff on successful connect
+
+                        # Heartbeat loop — keep alive until stop or disconnect
+                        next_hb = time.time() + hb
+                        while not stop.is_set():
+                            try:
+                                now = time.time()
+                                if now >= next_hb:
+                                    ws.send(json.dumps({'op': 1, 'd': seq}))
+                                    next_hb = now + hb
+                                ws.settimeout(min(5.0, max(0.5, next_hb - time.time())))
+                                try:
+                                    raw = ws.recv()
+                                except Exception as recv_err:
+                                    err_s = str(recv_err).lower()
+                                    if 'timed out' in err_s or 'timeout' in err_s:
+                                        continue
+                                    raise
+                                if not raw:
+                                    continue
+                                try:
+                                    d = json.loads(raw)
+                                except (json.JSONDecodeError, ValueError):
+                                    continue
+                                if d.get('s') is not None: seq = d['s']
+                                if d.get('op') == 1:
+                                    ws.send(json.dumps({'op': 1, 'd': seq}))
+                                    next_hb = time.time() + hb
+                                elif d.get('op') in (7, 9):
+                                    break  # reconnect requested or invalid session
+                            except:
+                                break  # connection lost
+
+                        # Disconnected — clean up and reconnect
+                        with _voice_ws_lock:
+                            ws_map = _voice_ws_registry.get(vkey, {})
+                            ws_map.pop(tok, None)
                         try: ws.close()
                         except: pass
-                        return
-                    _inc_action_stat(identifier, 'join_voice', 'failed')
-                    _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname}: {e}', 'red')
+
+                        if not stop.is_set():
+                            _log_action(identifier, 'join_voice', f'  [{idx}] ↻ {uname} disconnected, reconnecting in {backoff}s...', 'dim')
+                            stop.wait(backoff)
+
+                    except Exception as e:
+                        if stop.is_set():
+                            try:
+                                if ws: ws.close()
+                            except: pass
+                            return
+                        if not was_connected:
+                            _inc_action_stat(identifier, 'join_voice', 'failed')
+                        _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname}: {e}, reconnecting in {backoff}s...', 'red')
+                        try:
+                            if ws: ws.close()
+                        except: pass
+                        stop.wait(backoff)
+                        backoff = min(backoff * 2, max_backoff)
+
+                # Final cleanup when stop is set
+                with _voice_ws_lock:
+                    ws_map = _voice_ws_registry.get(vkey, {})
+                    ws_map.pop(tok, None)
+                _log_action(identifier, 'join_voice', f'  [{idx}] · {uname} stopped', 'dim')
 
             # Spawn one thread per token with 0.4s stagger (matches data_hub.py)
             threads = []
