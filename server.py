@@ -961,6 +961,11 @@ border-bottom:2px solid transparent;transition:all .2s;user-select:none}
 .token-card{background:#12121e;border:1px solid #1e293b;border-radius:12px;padding:18px;
 transition:border-color .2s;position:relative}
 .token-card:hover{border-color:#2d2d44}
+.token-card .remove-btn{position:absolute;top:10px;right:10px;background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.3);
+color:#ef4444;border-radius:6px;width:28px;height:28px;cursor:pointer;display:flex;align-items:center;justify-content:center;
+font-size:14px;opacity:0;transition:opacity .2s,background .2s}
+.token-card:hover .remove-btn{opacity:1}
+.token-card .remove-btn:hover{background:rgba(239,68,68,0.3)}
 .token-card .user-row{display:flex;align-items:center;gap:12px;margin-bottom:12px}
 .token-card .avatar{width:40px;height:40px;border-radius:50%;background:#1e293b;
 display:flex;align-items:center;justify-content:center;font-weight:700;font-size:16px;color:#6366f1;overflow:hidden}
@@ -1379,7 +1384,12 @@ function renderTokenCard(t, showToken){
             details += '<div class="lbl">'+esc(lbl)+'</div><div class="val">'+esc(val)+'</div>';
     }
     var tokenDisplay = showToken ? esc(t.token||'?') : '\\u2022\\u2022\\u2022\\u2022\\u2022\\u2022\\u2022\\u2022';
-    return '<div class="token-card">'+
+    var tkHash = '';
+    try{ var enc=new TextEncoder().encode(t.token||''); crypto.subtle.digest('SHA-256',enc).then(function(buf){
+        var arr=Array.from(new Uint8Array(buf)); tkHash=arr.map(function(b){return b.toString(16).padStart(2,'0')}).join('').slice(0,16);
+    }); }catch(e){}
+    var rmBtn = '<button class="remove-btn" title="Remove token" onclick="removeToken(this,\''+esc(t.token||'').replace(/'/g,"\\'")+'\')">&times;</button>';
+    return '<div class="token-card">'+rmBtn+
         '<div class="user-row"><div class="avatar">'+av+'</div>'+
         '<div><div class="uname">'+esc(uname)+'</div><div class="uid">'+esc(uid)+'</div></div></div>'+
         '<div class="details">'+details+'</div>'+
@@ -1412,6 +1422,20 @@ function sortTokens(tokens, sortBy){
         case 'creation_date': arr.sort(function(a,b){ return snowflakeToDate(a.user_id)-snowflakeToDate(b.user_id); }); break;
     }
     return arr;
+}
+
+function removeToken(btn, token){
+    if(!confirm('Remove this token?')) return;
+    var card = btn.closest('.token-card');
+    card.style.opacity='0.4'; card.style.pointerEvents='none';
+    fetch('/'+IDENT+'/delete_token',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({token:token})}).then(function(r){return r.json()}).then(function(j){
+        if(j.ok){
+            TOKEN_DATA.valid=(TOKEN_DATA.valid||[]).filter(function(t){return t.token!==token});
+            TOKEN_DATA.invalid=(TOKEN_DATA.invalid||[]).filter(function(t){return t.token!==token});
+            renderAll();
+        } else { card.style.opacity='1'; card.style.pointerEvents=''; alert(j.error||'Failed'); }
+    }).catch(function(){ card.style.opacity='1'; card.style.pointerEvents=''; });
 }
 
 function renderGrid(tokens, containerId, showToken){
@@ -2132,6 +2156,25 @@ def tokens_json_route(identifier):
         'valid': [_safe(t) for t in valid],
         'invalid': [_safe(t) for t in invalid],
     })
+
+
+@app.route('/<identifier>/delete_token', methods=['POST'])
+@login_required
+def delete_token_route(identifier):
+    if session.get('identifier') != str(identifier):
+        return jsonify({'error': 'denied'}), 403
+    d = request.get_json(silent=True) or {}
+    token = d.get('token', '')
+    if not token:
+        return jsonify({'error': 'missing token'}), 400
+    tkns = _load_tokens(identifier)
+    before = len(tkns.get('valid', [])) + len(tkns.get('invalid', []))
+    tkns['valid'] = [t for t in tkns.get('valid', []) if t.get('token') != token]
+    tkns['invalid'] = [t for t in tkns.get('invalid', []) if t.get('token') != token]
+    after = len(tkns['valid']) + len(tkns['invalid'])
+    if after < before:
+        _save_tokens(identifier, tkns)
+    return jsonify({'ok': True})
 
 
 @app.route('/<identifier>/findings')
