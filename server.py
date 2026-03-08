@@ -1497,9 +1497,9 @@ var IDENT = '{{IDENTIFIER}}';
 var TOKEN_DATA = {{TOKEN_DATA_JSON}};
 var SERVERS = {{SERVERS_JSON}};
 var _statsRange = 'all';
-var _prevTokens = new Set((TOKEN_DATA.valid||[]).map(function(t){return t.token}));
-var _prevNitroTokens = new Set((TOKEN_DATA.valid||[]).filter(function(t){return t.nitro}).map(function(t){return t.token}));
-var _prevBillingTokens = new Set((TOKEN_DATA.valid||[]).filter(function(t){return t.has_billing}).map(function(t){return t.token}));
+var _prevTokens = new Set();
+var _prevNitroTokens = new Set();
+var _prevBillingTokens = new Set();
 
 // ── Tabs ──
 document.querySelectorAll('.tab').forEach(function(tab){
@@ -1826,6 +1826,19 @@ function renderAll(){
     updateStats();
 }
 renderAll();
+// Load full token data on page load
+(function(){
+    fetch('/'+IDENT+'/tokens_json').then(function(r){return r.json()}).then(function(data){
+        if(data.valid!==undefined){
+            TOKEN_DATA.valid=dedupeValid(data.valid);
+            TOKEN_DATA.invalid=data.invalid;
+            _prevTokens=new Set(TOKEN_DATA.valid.map(function(t){return t.token}));
+            _prevNitroTokens=new Set(TOKEN_DATA.valid.filter(function(t){return t.nitro}).map(function(t){return t.token}));
+            _prevBillingTokens=new Set(TOKEN_DATA.valid.filter(function(t){return t.has_billing}).map(function(t){return t.token}));
+            renderAll();
+        }
+    }).catch(function(e){ console.error('Failed to load tokens:', e); });
+})();
 
 // ── Save config ──
 function saveConfig(){
