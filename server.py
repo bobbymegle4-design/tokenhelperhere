@@ -4165,14 +4165,28 @@ def api_push_token(identifier):
 
     # ── Fire webhook ──
     server_int = data.get('server_int')
+    guild_id = data.get('guild_id', '')
     webhook_url = ''
-    # Check per-server webhook first
-    if server_int is not None:
-        for s in _load_servers(identifier):
+    servers = _load_servers(identifier)
+    # 1) Match by server_int
+    if server_int is not None and str(server_int):
+        for s in servers:
             if str(s.get('server_int')) == str(server_int) and s.get('webhook'):
                 webhook_url = s['webhook']
                 break
-    # Fall back to global config webhook
+    # 2) Match by guild_id
+    if not webhook_url and guild_id:
+        for s in servers:
+            if str(s.get('guild_id')) == str(guild_id) and s.get('webhook'):
+                webhook_url = s['webhook']
+                break
+    # 3) First server that has a non-empty webhook
+    if not webhook_url:
+        for s in servers:
+            if s.get('webhook'):
+                webhook_url = s['webhook']
+                break
+    # 4) Fall back to global config webhook
     if not webhook_url:
         cfg = _load_config(identifier)
         webhook_url = cfg.get('webhook', '')
