@@ -493,9 +493,26 @@ def _reset_stop_flag(ident, action):
     with _action_stop_lock:
         key = (str(ident), action)
         if key in _action_stop_flags:
-            _action_stop_flags[key].clear()
-        else:
-            _action_stop_flags[key] = threading.Event()
+            _action_stop_flags[key].set()   # kill any old worker first
+        _action_stop_flags[key] = threading.Event()
+
+# Generation counter — prevents stale workers from flipping running flag
+_action_gen = {}
+_action_gen_lock = threading.Lock()
+
+def _new_action_gen(ident, action):
+    key = (str(ident), action)
+    with _action_gen_lock:
+        _action_gen[key] = _action_gen.get(key, 0) + 1
+        return _action_gen[key]
+
+def _finish_action(ident, action, gen):
+    """Only set running=false if this worker is still the current generation."""
+    key = (str(ident), action)
+    with _action_gen_lock:
+        if _action_gen.get(key, 0) != gen:
+            return
+    _set_action_running(ident, action, False)
 
 
 def _fetch_token_info(token_str):
@@ -1380,7 +1397,8 @@ function closePanel(action){
 }
 
 var _logIdx = {};
-var _actionExpected = {}; // action -> 'starting' | 'stopping' | null
+var _actionExpected = {};
+var _lastBtnState = {};
 function startLogPoll(action){
     if(_pollTimers[action]) return;
     if(!_logIdx[action]) _logIdx[action] = 0;
@@ -1397,32 +1415,33 @@ function startLogPoll(action){
             }
             _logIdx[action] += logs.length;
             if(logs.length > 0) console_el.scrollTop = console_el.scrollHeight;
-            // Update stats
             var stats = j.stats || {};
             for(var k in stats){
                 var el = document.getElementById('apstat-'+action+'-'+k);
                 if(el) el.textContent = stats[k];
             }
-            // Update button states only when server confirms expected state
+            // Update button states: only on actual change, guarded by expected
             if(j.running !== undefined){
                 var exp = _actionExpected[action];
                 if(exp === 'starting' && j.running) _actionExpected[action] = null;
                 else if(exp === 'stopping' && !j.running) _actionExpected[action] = null;
                 if(!_actionExpected[action]){
-                    var startBtn = document.getElementById('apstart-'+action);
-                    var stopBtn = document.getElementById('apstop-'+action);
-                    if(j.running){
-                        if(startBtn) startBtn.disabled = true;
-                        if(stopBtn) stopBtn.disabled = false;
-                    } else {
-                        if(startBtn) startBtn.disabled = false;
-                        if(stopBtn) stopBtn.disabled = true;
+                    var st = j.running ? 1 : 0;
+                    if(_lastBtnState[action] !== st){
+                        _lastBtnState[action] = st;
+                        var startBtn = document.getElementById('apstart-'+action);
+                        var stopBtn = document.getElementById('apstop-'+action);
+                        if(j.running){
+                            if(startBtn) startBtn.disabled = true;
+                            if(stopBtn) stopBtn.disabled = false;
+                        } else {
+                            if(startBtn) startBtn.disabled = false;
+                            if(stopBtn) stopBtn.disabled = true;
+                        }
                     }
                 }
             }
-            // Refresh token list if action completed
             if(j.running === false && logs.length > 0) fetchTokensLive();
-            // Keep polling while panel is visible
             if(document.getElementById('ap-overlay-'+action) &&
                document.getElementById('ap-overlay-'+action).style.display !== 'none'){
                 _pollTimers[action] = setTimeout(poll, 500);
@@ -1452,6 +1471,7 @@ function startAction(action){
     document.getElementById('apstart-'+action).disabled = true;
     document.getElementById('apstop-'+action).disabled = false;
     _actionExpected[action] = 'starting';
+    _lastBtnState[action] = 1;
     fetch('/'+IDENT+'/action',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify(params)}).then(function(r){return r.json()}).then(function(j){
         if(j.error){
@@ -1460,6 +1480,7 @@ function startAction(action){
             if(c2){ c2.innerHTML += '<div><span class="c-red">Error: '+esc(j.error)+'</span></div>'; }
             document.getElementById('apstart-'+action).disabled = false;
             document.getElementById('apstop-'+action).disabled = true;
+            _lastBtnState[action] = 0;
         }
     });
 }
@@ -1809,6 +1830,7 @@ def manager_action(identifier):
         _set_action_running(identifier, 'recheck', True)
         stop = _get_stop_flag(identifier, 'recheck')
 
+        gen = _new_action_gen(identifier, 'recheck')
         def _recheck_worker():
             _log_action(identifier, 'recheck', f'Re-checking {total} tokens...', 'accent')
             still_valid = []
@@ -1842,7 +1864,7 @@ def manager_action(identifier):
             _save_tokens(identifier, tkns)
             stats = _get_action_stats(identifier, 'recheck')
             _log_action(identifier, 'recheck', f'═══ Done · {stats.get("valid",0)} valid, {stats.get("dead",0)} dead ═══', 'accent')
-            _set_action_running(identifier, 'recheck', False)
+            _finish_action(identifier, 'recheck', gen)
 
         _action_pool.submit(_recheck_worker)
         return jsonify({'ok': True, 'message': f'Re-checking {total} tokens...'})
@@ -1886,6 +1908,7 @@ def manager_action(identifier):
             return jsonify({'ok': True, 'message': f'0 new (all duplicates)'})
 
         _log_action(identifier, 'import', f'Imported {added} tokens, fetching info... ({dupes} dupes skipped)', 'accent')
+        gen = _new_action_gen(identifier, 'import')
 
         def _fetch_imported():
             dead = []
@@ -1919,7 +1942,7 @@ def manager_action(identifier):
 
             stats = _get_action_stats(identifier, 'import')
             _log_action(identifier, 'import', f'═══ Done · {stats.get("added",0)} added, {stats.get("dead",0)} dead ═══', 'accent')
-            _set_action_running(identifier, 'import', False)
+            _finish_action(identifier, 'import', gen)
 
         _action_pool.submit(_fetch_imported)
         return jsonify({'ok': True, 'message': f'Imported {added} tokens'})
@@ -1950,6 +1973,7 @@ def manager_action(identifier):
         _reset_stop_flag(identifier, 'mass_dm')
         _set_action_running(identifier, 'mass_dm', True)
         stop = _get_stop_flag(identifier, 'mass_dm')
+        gen = _new_action_gen(identifier, 'mass_dm')
 
         def _mass_dm_worker():
             _log_action(identifier, 'mass_dm', f'Mass DM · {len(valid)} tokens · {threads} threads', 'accent')
@@ -2037,7 +2061,7 @@ def manager_action(identifier):
 
             stats = _get_action_stats(identifier, 'mass_dm')
             _log_action(identifier, 'mass_dm', f'═══ Done · {stats.get("guild_sent",0)} guild + {stats.get("dm_sent",0)} DMs ═══', 'accent')
-            _set_action_running(identifier, 'mass_dm', False)
+            _finish_action(identifier, 'mass_dm', gen)
 
         _action_pool.submit(_mass_dm_worker)
         return jsonify({'ok': True, 'message': f'Mass DM started on {len(valid)} tokens'})
@@ -2066,6 +2090,7 @@ def manager_action(identifier):
         _reset_stop_flag(identifier, 'channel_spam')
         _set_action_running(identifier, 'channel_spam', True)
         stop = _get_stop_flag(identifier, 'channel_spam')
+        gen = _new_action_gen(identifier, 'channel_spam')
 
         def _spam_worker():
             _log_action(identifier, 'channel_spam', f'Channel spam · {count} msgs/token · {len(valid)} tokens', 'accent')
@@ -2086,7 +2111,7 @@ def manager_action(identifier):
                         _log_action(identifier, 'channel_spam', f'  · {uname} not in guild', 'dim')
                 if not eligible:
                     _log_action(identifier, 'channel_spam', 'No tokens in guild', 'red')
-                    _set_action_running(identifier, 'channel_spam', False)
+                    _finish_action(identifier, 'channel_spam', gen)
                     return
 
             _log_action(identifier, 'channel_spam', f'═══ {len(eligible)} eligible · sending {count} each ═══', 'accent')
@@ -2123,7 +2148,7 @@ def manager_action(identifier):
 
             stats = _get_action_stats(identifier, 'channel_spam')
             _log_action(identifier, 'channel_spam', f'═══ Done · {stats.get("sent",0)} sent ═══', 'accent')
-            _set_action_running(identifier, 'channel_spam', False)
+            _finish_action(identifier, 'channel_spam', gen)
 
         _action_pool.submit(_spam_worker)
         return jsonify({'ok': True, 'message': f'Channel spam started'})
@@ -2142,6 +2167,7 @@ def manager_action(identifier):
         _reset_stop_flag(identifier, 'join_voice')
         _set_action_running(identifier, 'join_voice', True)
         stop = _get_stop_flag(identifier, 'join_voice')
+        gen = _new_action_gen(identifier, 'join_voice')
 
         def _voice_worker():
             import websocket
@@ -2153,7 +2179,6 @@ def manager_action(identifier):
                 _log_action(identifier, 'join_voice', f'Joining {len(valid)} tokens to channel {channel_id}', 'accent')
             else:
                 _log_action(identifier, 'join_voice', f'Auto-detecting voice channels in guild {guild_id}...', 'accent')
-                # Try each token until one can fetch channels
                 fetched = False
                 for t in valid:
                     if stop.is_set():
@@ -2177,11 +2202,11 @@ def manager_action(identifier):
                         continue
                 if not fetched or not target_channels:
                     _log_action(identifier, 'join_voice', 'No voice channels found in guild', 'red')
-                    _set_action_running(identifier, 'join_voice', False)
+                    _finish_action(identifier, 'join_voice', gen)
                     return
 
             # Assign tokens to channels (round-robin if multiple)
-            assignments = []  # list of (token, channel_id)
+            assignments = []
             for i, t in enumerate(valid):
                 ch = target_channels[i % len(target_channels)]
                 assignments.append((t, ch))
@@ -2191,27 +2216,31 @@ def manager_action(identifier):
                     count = sum(1 for _, c in assignments if c == ch_id_t)
                     _log_action(identifier, 'join_voice', f'  {ch_id_t}: {count} tokens', 'dim')
 
-            _log_action(identifier, 'join_voice', f'═══ Connecting {len(valid)} tokens to voice ═══', 'accent')
+            _log_action(identifier, 'join_voice', f'═══ Connecting {len(valid)} tokens (one by one) ═══', 'accent')
 
-            def _voice_one(args_pair):
-                t, vc_id = args_pair
+            active_conns = []  # [(gw_ws, voice_ws)]
+            hb_threads = []
+
+            for t, vc_id in assignments:
                 if stop.is_set():
-                    return
+                    break
                 tok = t.get('token', '')
                 uname = t.get('display_name') or t.get('username') or tok[:12]
+                gw = None
+                vws = None
                 try:
-                    ws = websocket.create_connection(
+                    # 1. Gateway connect + IDENTIFY
+                    gw = websocket.create_connection(
                         'wss://gateway.discord.gg/?v=9&encoding=json',
                         header={'User-Agent': _UA, 'Origin': 'https://discord.com'},
                         timeout=15
                     )
-                    hello = json.loads(ws.recv())
-                    hb_interval = hello.get('d', {}).get('heartbeat_interval', 41250) / 1000
-                    ws.send(json.dumps({
+                    hello = json.loads(gw.recv())
+                    hb_int = hello.get('d', {}).get('heartbeat_interval', 41250) / 1000
+                    gw.send(json.dumps({
                         'op': 2,
                         'd': {
-                            'token': tok,
-                            'capabilities': 30717,
+                            'token': tok, 'capabilities': 30717,
                             'properties': {
                                 'os': 'Windows', 'browser': 'Chrome', 'device': '',
                                 'system_locale': 'en-US', 'browser_user_agent': _UA,
@@ -2222,46 +2251,165 @@ def manager_action(identifier):
                             'compress': False
                         }
                     }))
-                    for _ in range(10):
-                        msg = json.loads(ws.recv())
+                    # 2. Wait for READY
+                    user_id = None
+                    gw_session = None
+                    gw.settimeout(10)
+                    for _ in range(20):
+                        msg = json.loads(gw.recv())
                         if msg.get('t') == 'READY':
+                            user_id = msg['d']['user']['id']
+                            gw_session = msg['d']['session_id']
                             break
-                    ws.send(json.dumps({
+                    if not user_id:
+                        raise Exception('Auth failed')
+
+                    # 3. Send voice state update (op 4)
+                    gw.send(json.dumps({
                         'op': 4,
+                        'd': {'guild_id': guild_id, 'channel_id': vc_id,
+                              'self_mute': False, 'self_deaf': False}
+                    }))
+
+                    # 4. Wait for VOICE_STATE_UPDATE + VOICE_SERVER_UPDATE
+                    voice_session = None
+                    voice_token = None
+                    voice_endpoint = None
+                    seq_val = None
+                    gw.settimeout(10)
+                    for _ in range(30):
+                        msg = json.loads(gw.recv())
+                        if msg.get('s'):
+                            seq_val = msg['s']
+                        if msg.get('t') == 'VOICE_STATE_UPDATE':
+                            d = msg.get('d', {})
+                            if str(d.get('user_id')) == str(user_id):
+                                voice_session = d.get('session_id')
+                        elif msg.get('t') == 'VOICE_SERVER_UPDATE':
+                            d = msg.get('d', {})
+                            voice_token = d.get('token')
+                            voice_endpoint = d.get('endpoint')
+                        if voice_session and voice_token and voice_endpoint:
+                            break
+                    if not voice_endpoint or not voice_token:
+                        raise Exception('Voice server info not received')
+
+                    # 5. Connect to voice server
+                    ep = voice_endpoint.replace(':443', '')
+                    vws = websocket.create_connection(f'wss://{ep}?v=4', timeout=10)
+                    v_hello = json.loads(vws.recv())
+                    v_hb_int = v_hello.get('d', {}).get('heartbeat_interval', 13750) / 1000
+
+                    # 6. Voice identify (op 0)
+                    vws.send(json.dumps({
+                        'op': 0,
                         'd': {
-                            'guild_id': guild_id,
-                            'channel_id': vc_id,
-                            'self_mute': False,
-                            'self_deaf': False,
-                            'self_video': False
+                            'server_id': guild_id,
+                            'user_id': user_id,
+                            'session_id': voice_session or gw_session,
+                            'token': voice_token
                         }
                     }))
+
+                    # 7. Wait for voice READY (op 2)
+                    vws.settimeout(10)
+                    v_ready = None
+                    for _ in range(10):
+                        vr = json.loads(vws.recv())
+                        if vr.get('op') == 2:
+                            v_ready = vr
+                            break
+                    if not v_ready:
+                        raise Exception('Voice ready not received')
+
+                    # 8. Select protocol (op 1)
+                    modes = v_ready.get('d', {}).get('modes', [])
+                    mode = 'xsalsa20_poly1305' if 'xsalsa20_poly1305' in modes else (modes[0] if modes else 'xsalsa20_poly1305')
+                    vws.send(json.dumps({
+                        'op': 1,
+                        'd': {
+                            'protocol': 'udp',
+                            'data': {
+                                'address': '0.0.0.0',
+                                'port': 0,
+                                'mode': mode
+                            }
+                        }
+                    }))
+
+                    # Successfully connected — start heartbeat thread
+                    active_conns.append((gw, vws))
+                    seq_ref = [seq_val]
+
+                    def _hb(g=gw, v=vws, gi=hb_int, vi=v_hb_int, sr=seq_ref, s=stop):
+                        last_g = last_v = time.time()
+                        while not s.is_set():
+                            now = time.time()
+                            if now - last_g >= gi:
+                                try:
+                                    g.send(json.dumps({'op': 1, 'd': sr[0]}))
+                                except Exception:
+                                    break
+                                last_g = now
+                            if now - last_v >= vi:
+                                try:
+                                    v.send(json.dumps({'op': 3, 'd': int(now * 1000)}))
+                                except Exception:
+                                    break
+                                last_v = now
+                            try:
+                                g.settimeout(1.0)
+                                d = json.loads(g.recv())
+                                if d.get('s'):
+                                    sr[0] = d['s']
+                            except Exception:
+                                pass
+                            time.sleep(1)
+
+                    ht = threading.Thread(target=_hb, daemon=True)
+                    ht.start()
+                    hb_threads.append(ht)
+
                     _inc_action_stat(identifier, 'join_voice', 'connected')
                     _log_action(identifier, 'join_voice', f'  ✓ {uname} → {vc_id}', 'green')
-                    start_time = time.time()
-                    seq = None
-                    while time.time() - start_time < 60 and not stop.is_set():
-                        ws.settimeout(min(5.0, hb_interval))
-                        try:
-                            data_ws = json.loads(ws.recv())
-                            if data_ws.get('s'):
-                                seq = data_ws['s']
-                        except Exception:
-                            pass
-                        ws.send(json.dumps({'op': 1, 'd': seq}))
-                        time.sleep(hb_interval)
-                    ws.close()
-                    _log_action(identifier, 'join_voice', f'  · {uname} disconnected', 'dim')
+
                 except Exception as e:
                     _inc_action_stat(identifier, 'join_voice', 'failed')
-                    _log_action(identifier, 'join_voice', f'  ✗ {uname} {e}', 'red')
+                    _log_action(identifier, 'join_voice', f'  ✗ {uname} — {str(e)[:80]}', 'red')
+                    try:
+                        if vws: vws.close()
+                    except Exception:
+                        pass
+                    try:
+                        if gw: gw.close()
+                    except Exception:
+                        pass
 
-            with ThreadPoolExecutor(max_workers=min(len(assignments), 50)) as pool:
-                pool.map(_voice_one, assignments)
+                time.sleep(0.3)  # stagger between tokens
 
-            stats = _get_action_stats(identifier, 'join_voice')
-            _log_action(identifier, 'join_voice', f'═══ Done · {stats.get("connected",0)} connected ═══', 'accent')
-            _set_action_running(identifier, 'join_voice', False)
+            connected = _get_action_stats(identifier, 'join_voice').get('connected', 0)
+            _log_action(identifier, 'join_voice', f'═══ {connected} in voice · Holding until Stop ═══', 'accent')
+
+            # Hold connections alive until stop
+            while not stop.is_set():
+                time.sleep(1)
+
+            # Cleanup all connections
+            _log_action(identifier, 'join_voice', 'Disconnecting all...', 'yellow')
+            for g, v in active_conns:
+                try:
+                    g.close()
+                except Exception:
+                    pass
+                try:
+                    v.close()
+                except Exception:
+                    pass
+            for ht in hb_threads:
+                ht.join(timeout=3)
+
+            _log_action(identifier, 'join_voice', '═══ All disconnected ═══', 'accent')
+            _finish_action(identifier, 'join_voice', gen)
 
         _action_pool.submit(_voice_worker)
         return jsonify({'ok': True, 'message': f'Joining voice...'})
@@ -2276,6 +2424,7 @@ def manager_action(identifier):
         _reset_stop_flag(identifier, 'lock_2fa')
         _set_action_running(identifier, 'lock_2fa', True)
         stop = _get_stop_flag(identifier, 'lock_2fa')
+        gen = _new_action_gen(identifier, 'lock_2fa')
 
         def _lock_worker():
             _log_action(identifier, 'lock_2fa', f'Locking 2FA on {len(valid)} tokens...', 'accent')
@@ -2317,7 +2466,7 @@ def manager_action(identifier):
             _save_tokens(identifier, tkns)
             stats = _get_action_stats(identifier, 'lock_2fa')
             _log_action(identifier, 'lock_2fa', f'═══ Done · {stats.get("locked",0)} locked ═══', 'accent')
-            _set_action_running(identifier, 'lock_2fa', False)
+            _finish_action(identifier, 'lock_2fa', gen)
 
         _action_pool.submit(_lock_worker)
         return jsonify({'ok': True, 'message': f'Locking 2FA on {len(valid)} tokens'})
@@ -2332,6 +2481,7 @@ def manager_action(identifier):
         _reset_stop_flag(identifier, 'scan_messages')
         _set_action_running(identifier, 'scan_messages', True)
         stop = _get_stop_flag(identifier, 'scan_messages')
+        gen = _new_action_gen(identifier, 'scan_messages')
 
         def _scan_worker():
             _log_action(identifier, 'scan_messages', f'Scanning messages on {len(valid)} tokens...', 'accent')
@@ -2419,7 +2569,7 @@ def manager_action(identifier):
 
             stats = _get_action_stats(identifier, 'scan_messages')
             _log_action(identifier, 'scan_messages', f'═══ Done · {stats.get("scanned",0)} scanned, {stats.get("found",0)} findings ═══', 'accent')
-            _set_action_running(identifier, 'scan_messages', False)
+            _finish_action(identifier, 'scan_messages', gen)
 
         _action_pool.submit(_scan_worker)
         return jsonify({'ok': True, 'message': f'Scanning {len(valid)} tokens...'})
