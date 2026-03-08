@@ -105,6 +105,12 @@ def _init_db():
             created_at TEXT DEFAULT '',
             UNIQUE(identifier, server_int)
         )''')
+        cur.execute('''CREATE TABLE IF NOT EXISTS accounts (
+            id SERIAL PRIMARY KEY,
+            username TEXT NOT NULL UNIQUE,
+            password TEXT NOT NULL,
+            identifier TEXT NOT NULL
+        )''')
         conn.commit()
         cur.close()
         conn.close()
@@ -117,17 +123,43 @@ _init_db()
 
 # ━━━━━━━━━━━━ Accounts ━━━━━━━━━━━━
 def _load_accounts():
-    if not os.path.exists(ACCOUNTS_FILE):
+    if not TOKEN_DB:
+        if not os.path.exists(ACCOUNTS_FILE):
+            return []
+        with _file_lock:
+            with open(ACCOUNTS_FILE, 'r', encoding='utf-8') as f:
+                return json.load(f)
+    try:
+        conn = _get_db()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute('SELECT username, password, identifier FROM accounts ORDER BY id')
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        conn.close()
+        return rows
+    except Exception as e:
+        print(f'[panel] load_accounts error: {e}')
         return []
-    with _file_lock:
-        with open(ACCOUNTS_FILE, 'r', encoding='utf-8') as f:
-            return json.load(f)
 
 
 def _save_accounts(accounts):
-    with _file_lock:
-        with open(ACCOUNTS_FILE, 'w', encoding='utf-8') as f:
-            json.dump(accounts, f, indent=2, ensure_ascii=False)
+    if not TOKEN_DB:
+        with _file_lock:
+            with open(ACCOUNTS_FILE, 'w', encoding='utf-8') as f:
+                json.dump(accounts, f, indent=2, ensure_ascii=False)
+        return
+    try:
+        conn = _get_db()
+        cur = conn.cursor()
+        cur.execute('DELETE FROM accounts')
+        for acc in accounts:
+            cur.execute('INSERT INTO accounts (username, password, identifier) VALUES (%s, %s, %s)',
+                        (acc['username'], acc['password'], str(acc['identifier'])))
+        conn.commit()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        print(f'[panel] save_accounts error: {e}')
 
 
 def _hash_pw(pw):
@@ -3150,18 +3182,23 @@ def api_delete_token(identifier, token_hash):
 
 
 # ━━━━━━━━━━━━ Main ━━━━━━━━━━━━
-if __name__ == '__main__':
-    # Create default accounts.json if it doesn't exist
-    if not os.path.exists(ACCOUNTS_FILE):
-        default_accounts = [
-            {
-                'username': 'admin',
-                'password': 'admin',
-                'identifier': '1',
-            }
-        ]
-        _save_accounts(default_accounts)
-        print(f'[panel] Created default accounts.json (admin/admin, identifier=1)')
+def _seed_default_account():
+    """Create default admin account if none exist (works for both DB and file mode)."""
+    existing = _load_accounts()
+    if existing:
+        return
+    default_accounts = [
+        {
+            'username': 'admin',
+            'password': 'admin',
+            'identifier': '1',
+        }
+    ]
+    _save_accounts(default_accounts)
+    print('[panel] Created default account (admin/admin, identifier=1)')
 
+_seed_default_account()
+
+if __name__ == '__main__':
     print(f'[panel] Starting Token Panel on port {PORT}')
     app.run(host='0.0.0.0', port=PORT, debug=False)
