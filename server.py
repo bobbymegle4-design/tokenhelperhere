@@ -2192,16 +2192,6 @@ def manager_action(identifier):
                     except (json.JSONDecodeError, ValueError):
                         continue
 
-            def _can_connect(channel):
-                """Check if @everyone can CONNECT to this channel via permission_overwrites."""
-                overwrites = channel.get('permission_overwrites', [])
-                for ow in overwrites:
-                    if str(ow.get('id')) == str(guild_id) and ow.get('type') == 0:
-                        deny = int(ow.get('deny', '0'))
-                        if deny & (1 << 20):  # CONNECT permission bit
-                            return False
-                return True
-
             # Channel detection — use ALL valid tokens for probing, not just limited
             target_channels = []
             if channel_id:
@@ -2222,19 +2212,10 @@ def manager_action(identifier):
                             chs = r.json()
                             vcs = [c for c in chs if c.get('type') in (2, 13)]
                             if vcs:
-                                # Filter by permissions — skip channels where @everyone can't CONNECT
-                                accessible = [c for c in vcs if _can_connect(c)]
-                                skipped = [c for c in vcs if not _can_connect(c)]
-                                for sc in skipped:
-                                    _log_action(identifier, 'join_voice', f'  Skipping #{sc.get("name", sc["id"])} ({sc["id"]}) — CONNECT denied', 'dim')
-                                if accessible:
-                                    target_channels = [c['id'] for c in accessible]
-                                    names = [f"#{c.get('name', c['id'])}" for c in accessible]
-                                    _log_action(identifier, 'join_voice', f'Found {len(accessible)} accessible voice channels: {", ".join(names)}', 'cyan')
-                                    break
-                                else:
-                                    _log_action(identifier, 'join_voice', f'  [{uname}] {len(vcs)} VCs found but all have CONNECT denied', 'red')
-                                    continue
+                                target_channels = [c['id'] for c in vcs]
+                                names = [f"#{c.get('name', c['id'])}" for c in vcs]
+                                _log_action(identifier, 'join_voice', f'Found {len(vcs)} voice channels: {", ".join(names)}', 'cyan')
+                                break
                             else:
                                 _log_action(identifier, 'join_voice', f'  [{uname}] 200 but no voice channels, trying next...', 'dim')
                                 continue
