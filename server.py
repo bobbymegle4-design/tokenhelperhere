@@ -301,8 +301,9 @@ text-align:center;max-width:400px}
 <div class="action-grid">
 <div class="action-card">
 <h4>Mass DM</h4>
-<p>Send configured DM to all friends</p>
-<button class="action-btn blue" onclick="managerAction('mass_dm')">Run</button>
+<p>Send a DM to all friends</p>
+<textarea class="action-input" id="act-dm-msg" placeholder="Message to send" style="min-height:60px;resize:vertical"></textarea>
+<button class="action-btn blue" onclick="managerAction('mass_dm',{message:gv('act-dm-msg')})">Run</button>
 </div>
 <div class="action-card">
 <h4>Channel Spam</h4>
@@ -490,7 +491,7 @@ function copyAllTokens(){
 function importTokens(){
     var text=document.getElementById('import-tokens-text').value.trim();
     if(!text) return;
-    var tokens=text.split('\\n').filter(function(t){return t.trim()});
+    var tokens=text.split('\\n').map(function(t){return t.trim()}).filter(function(t){return t.length>0});
     managerAction('import',{tokens:tokens});
 }
 function confirmAction(action,text){
