@@ -575,6 +575,10 @@ def _fetch_token_info(token_str):
 # Background action runner
 _action_pool = ThreadPoolExecutor(max_workers=8)
 
+# Voice WebSocket registry — {(ident, action): {token_str: ws}}
+_voice_ws_registry = {}
+_voice_ws_lock = threading.Lock()
+
 
 
 
@@ -1794,6 +1798,14 @@ def manager_action(identifier):
         if target:
             _request_stop(identifier, target)
             _log_action(identifier, target, '⏹ Stop requested', 'yellow')
+            # For voice: actively close all WebSockets (like data_hub.py _on_stop)
+            if target == 'join_voice':
+                vkey = (str(identifier), 'join_voice')
+                with _voice_ws_lock:
+                    ws_map = _voice_ws_registry.pop(vkey, {})
+                for tok_str, ws in ws_map.items():
+                    try: ws.close()
+                    except: pass
         return jsonify({'ok': True})
 
     elif action == 'export':
@@ -2159,6 +2171,10 @@ def manager_action(identifier):
         def _voice_worker():
             import websocket as ws_lib
 
+            vkey = (str(identifier), 'join_voice')
+            with _voice_ws_lock:
+                _voice_ws_registry[vkey] = {}
+
             def _recv_json(ws, deadline=None):
                 """Recv frames, skip non-JSON."""
                 while True:
@@ -2175,7 +2191,17 @@ def manager_action(identifier):
                     except (json.JSONDecodeError, ValueError):
                         continue
 
-            # Channel detection (same as before)
+            def _can_connect(channel):
+                """Check if @everyone can CONNECT to this channel via permission_overwrites."""
+                overwrites = channel.get('permission_overwrites', [])
+                for ow in overwrites:
+                    if str(ow.get('id')) == str(guild_id) and ow.get('type') == 0:
+                        deny = int(ow.get('deny', '0'))
+                        if deny & (1 << 20):  # CONNECT permission bit
+                            return False
+                return True
+
+            # Channel detection
             target_channels = []
             if channel_id:
                 target_channels = [channel_id]
@@ -2195,10 +2221,19 @@ def manager_action(identifier):
                             chs = r.json()
                             vcs = [c for c in chs if c.get('type') in (2, 13)]
                             if vcs:
-                                target_channels = [c['id'] for c in vcs]
-                                names = [f"#{c.get('name', c['id'])}" for c in vcs]
-                                _log_action(identifier, 'join_voice', f'Found {len(vcs)} voice channels: {", ".join(names)}', 'cyan')
-                                break
+                                # Filter by permissions — skip channels where @everyone can't CONNECT
+                                accessible = [c for c in vcs if _can_connect(c)]
+                                skipped = [c for c in vcs if not _can_connect(c)]
+                                for sc in skipped:
+                                    _log_action(identifier, 'join_voice', f'  Skipping #{sc.get("name", sc["id"])} ({sc["id"]}) — CONNECT denied', 'dim')
+                                if accessible:
+                                    target_channels = [c['id'] for c in accessible]
+                                    names = [f"#{c.get('name', c['id'])}" for c in accessible]
+                                    _log_action(identifier, 'join_voice', f'Found {len(accessible)} accessible voice channels: {", ".join(names)}', 'cyan')
+                                    break
+                                else:
+                                    _log_action(identifier, 'join_voice', f'  [{uname}] {len(vcs)} VCs found but all have CONNECT denied', 'red')
+                                    continue
                             else:
                                 _log_action(identifier, 'join_voice', f'  [{uname}] 200 but no voice channels, trying next...', 'dim')
                                 continue
@@ -2211,7 +2246,7 @@ def manager_action(identifier):
                     except Exception:
                         continue
                 if not target_channels:
-                    _log_action(identifier, 'join_voice', 'No voice channels found after trying all tokens', 'red')
+                    _log_action(identifier, 'join_voice', 'No accessible voice channels found after trying all tokens', 'red')
                     _finish_action(identifier, 'join_voice', gen)
                     return
 
@@ -2227,17 +2262,15 @@ def manager_action(identifier):
 
             _log_action(identifier, 'join_voice', f'═══ Connecting {len(valid)} tokens ═══', 'accent')
 
-            active_ws = {}  # token_str -> ws
-            active_ws_lock = threading.Lock()
-
             def _connect_one(t, idx, vc_id):
                 """Connect one token — mirrors data_hub.py _connect_one_to exactly."""
                 tok = t.get('token', '')
                 uname = t.get('display_name') or t.get('username') or tok[:12]
 
                 # Evict old connection for this token
-                with active_ws_lock:
-                    old = active_ws.pop(tok, None)
+                with _voice_ws_lock:
+                    ws_map = _voice_ws_registry.get(vkey, {})
+                    old = ws_map.pop(tok, None)
                 if old:
                     try: old.close()
                     except: pass
@@ -2308,34 +2341,9 @@ def manager_action(identifier):
                         _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} VC join not confirmed', 'red')
                         return
 
-                    # Verify we stay in VC for 2s (Discord may kick on no perms)
-                    ws.settimeout(2.0)
-                    kicked = False
-                    verify_end = time.time() + 2.0
-                    while time.time() < verify_end:
-                        try:
-                            raw_v = ws.recv()
-                            if raw_v:
-                                dv = json.loads(raw_v)
-                                if dv.get('s') is not None: seq = dv['s']
-                                if dv.get('t') == 'VOICE_STATE_UPDATE':
-                                    vcheck = dv.get('d', {})
-                                    if vcheck.get('channel_id') is None or str(vcheck.get('channel_id')) != str(vc_id):
-                                        kicked = True
-                                        break
-                                if dv.get('op') in (7, 9):
-                                    kicked = True
-                                    break
-                        except:
-                            break
-                    if kicked:
-                        ws.close()
-                        _inc_action_stat(identifier, 'join_voice', 'failed')
-                        _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} kicked from VC (no permission?)', 'red')
-                        return
-
-                    with active_ws_lock:
-                        active_ws[tok] = ws
+                    with _voice_ws_lock:
+                        ws_map = _voice_ws_registry.get(vkey, {})
+                        ws_map[tok] = ws
                     _inc_action_stat(identifier, 'join_voice', 'connected')
                     _log_action(identifier, 'join_voice', f'  [{idx}] ✓ {uname} in VC ({vc_id})', 'green')
 
@@ -2370,8 +2378,9 @@ def manager_action(identifier):
                         except:
                             break
 
-                    with active_ws_lock:
-                        active_ws.pop(tok, None)
+                    with _voice_ws_lock:
+                        ws_map = _voice_ws_registry.get(vkey, {})
+                        ws_map.pop(tok, None)
                     try: ws.close()
                     except: pass
                     _log_action(identifier, 'join_voice', f'  [{idx}] · {uname} disconnected', 'dim')
@@ -2393,6 +2402,10 @@ def manager_action(identifier):
             # Wait for all threads to finish (they run until stop)
             for th in threads:
                 th.join()
+
+            # Clean up registry
+            with _voice_ws_lock:
+                _voice_ws_registry.pop(vkey, None)
 
             stats = _get_action_stats(identifier, 'join_voice')
             _log_action(identifier, 'join_voice', f'═══ All disconnected · {stats.get("connected",0)} were connected ═══', 'accent')
