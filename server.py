@@ -3001,17 +3001,85 @@ def manager_action(identifier):
 
 # ━━━━━━━━━━━━ API Endpoints (for RESTORECORD) ━━━━━━━━━━━━
 
-@app.route('/api/<identifier>/servers/<int:server_int>/bot_token', methods=['GET'])
+@app.route('/api/<identifier>/servers/<int:server_int>/info', methods=['GET'])
 @api_key_required
-def api_get_server_bot_token(identifier, server_int):
-    """RESTORECORD calls this to get the bot token for a specific server."""
+def api_get_server_info(identifier, server_int):
+    """RESTORECORD calls this to get server info (guild name, etc). Bot token is NEVER exposed."""
     for s in _load_servers(identifier):
         if int(s['server_int']) == server_int:
-            bt = s.get('bot_token', '')
-            if bt:
-                return jsonify({'bot_token': bt})
-            return jsonify({'error': 'no bot token configured'}), 404
+            return jsonify({
+                'guild_id': s.get('guild_id', ''),
+                'verify_role_id': s.get('verify_role_id', ''),
+                'guild_name': s.get('guild_name', ''),
+                'member_count': s.get('member_count', 0),
+                'has_bot_token': bool(s.get('bot_token', '')),
+            })
     return jsonify({'error': 'server not found'}), 404
+
+
+@app.route('/api/<identifier>/servers/<int:server_int>/assign_role', methods=['POST'])
+@api_key_required
+def api_assign_role(identifier, server_int):
+    """RESTORECORD calls this with {user_id} to assign the verified role.
+    Bot token never leaves this server — role assignment happens here."""
+    data = request.get_json(force=True)
+    user_id = str(data.get('user_id', '')).strip()
+    if not user_id or not user_id.isdigit():
+        return jsonify({'error': 'user_id required'}), 400
+    srv = None
+    for s in _load_servers(identifier):
+        if int(s['server_int']) == server_int:
+            srv = s
+            break
+    if not srv:
+        return jsonify({'error': 'server not found'}), 404
+    bot_token = srv.get('bot_token', '')
+    guild_id = srv.get('guild_id', '')
+    role_id = srv.get('verify_role_id', '')
+    if not all([bot_token, guild_id, role_id]):
+        return jsonify({'error': 'server not fully configured'}), 400
+    # Assign the role via Discord API — bot token stays on this server
+    try:
+        sess = _get_session()
+        url = f'https://discord.com/api/v9/guilds/{guild_id}/members/{user_id}/roles/{role_id}'
+        h = {
+            'Authorization': f'Bot {bot_token}',
+            'User-Agent': 'DiscordBot (https://restorecordverify.info, 1.0)',
+            'X-Audit-Log-Reason': 'RestoreCord verification',
+            'Content-Length': '0',
+        }
+        for attempt in range(3):
+            try:
+                r = sess.put(url, headers=h, timeout=10)
+            except Exception as net_err:
+                print(f'[api-role] Network error attempt {attempt+1}/3: {net_err}')
+                if attempt < 2:
+                    import time; time.sleep(2 * (attempt + 1))
+                    sess = _get_session()
+                    continue
+                return jsonify({'error': 'network error'}), 502
+            if r.status_code in (200, 204):
+                print(f'[api-role] ✓ Assigned role {role_id} to {user_id} in {guild_id}')
+                return jsonify({'success': True})
+            elif r.status_code == 429:
+                retry_after = 5
+                try: retry_after = r.json().get('retry_after', 5)
+                except: pass
+                import time; time.sleep(retry_after)
+                continue
+            elif r.status_code in (500, 502, 503, 504):
+                if attempt < 2:
+                    import time; time.sleep(2 * (attempt + 1))
+                    sess = _get_session()
+                    continue
+                return jsonify({'error': f'discord error {r.status_code}'}), 502
+            else:
+                print(f'[api-role] ✗ Role assign failed [{r.status_code}]: {r.text[:300]}')
+                return jsonify({'error': f'discord {r.status_code}'}), 400
+        return jsonify({'error': 'max retries'}), 502
+    except Exception as e:
+        print(f'[api-role] Error: {e}')
+        return jsonify({'error': 'internal error'}), 500
 
 
 @app.route('/api/<identifier>/config', methods=['GET'])
