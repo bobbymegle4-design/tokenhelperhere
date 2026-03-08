@@ -1966,11 +1966,11 @@ var _pollTimers = {};
 var PANEL_DEFS = {
     mass_dm: {
         title: '\\ud83d\\udcac Mass DM',
-        desc: 'Sequential mode: DMs first, then guild channels. 0.4s delay between successful sends. Auto-retry on 429.',
+        desc: 'All tokens fire at once. DMs first, then guild channels. 0.4s between sends per token.',
         config: function(){
             return '<div class="ap-row"><label>Message</label><input type="text" id="ap-mass_dm-msg" placeholder="Enter message..." style="flex:1"></div>';
         },
-        stats: [['guild_sent','Guild Msgs','#22c55e'],['dm_sent','DMs Sent','#22c55e'],['blocked','Blocked/403','#64748b'],['failed','Failed','#ef4444'],['dead','Dead','#ef4444'],['ratelimit','Rate-limited','#eab308'],['tokens_done','Tokens Done','#06b6d4']],
+        stats: [['dm_sent','DMs Sent','#22c55e'],['guild_sent','Guild Msgs','#22c55e'],['blocked','Blocked/Closed','#64748b'],['failed','Failed','#ef4444'],['dead','Dead','#ef4444'],['ratelimit','Rate-limited','#eab308'],['tokens_done','Tokens Done','#06b6d4']],
         getParams: function(){ return {message:gv('ap-mass_dm-msg')}; }
     },
     channel_spam: {
@@ -3299,7 +3299,10 @@ def manager_action(identifier):
         message = data.get('message', '').strip()
         if not message:
             return jsonify({'error': 'Message required'})
-        valid = _limited(tkns.get('valid', []))
+        # ALL tokens — ignore _limited, use everything
+        valid = tkns.get('valid', [])
+        if specific_token:
+            valid = [t for t in valid if t.get('token') == specific_token][:1]
         if not valid:
             return jsonify({'error': 'No valid tokens'})
 
@@ -3311,16 +3314,42 @@ def manager_action(identifier):
         gen = _new_action_gen(identifier, 'mass_dm')
 
         def _mass_dm_worker():
-            _log_action(identifier, 'mass_dm', f'Mass DM · {len(valid)} tokens · Sequential mode', 'accent')
+            _log_action(identifier, 'mass_dm', f'Mass DM · {len(valid)} tokens · all parallel', 'accent')
 
-            # Sequential processing
-            for t in valid:
+            def _send_with_retry(tok, path, payload, label, max_retries=5):
+                """Send a message with 429 retry. Returns: 'ok', 'dead', 'blocked', 'failed'."""
+                for attempt in range(max_retries):
+                    if stop.is_set():
+                        return 'stopped'
+                    try:
+                        r = _discord_post(tok, path, payload)
+                    except Exception:
+                        return 'failed'
+                    if r.status_code == 200:
+                        return 'ok'
+                    if r.status_code == 401:
+                        return 'dead'
+                    if r.status_code == 403:
+                        return 'blocked'
+                    if r.status_code == 429:
+                        try:
+                            wait = r.json().get('retry_after', 5)
+                        except Exception:
+                            wait = 5
+                        _inc_action_stat(identifier, 'mass_dm', 'ratelimit')
+                        _log_action(identifier, 'mass_dm', f'  ⏳ {label} 429 retry {attempt+1}/{max_retries} ({wait:.1f}s)', 'yellow')
+                        time.sleep(wait + 0.3)
+                        continue
+                    return 'failed'
+                return 'failed'  # exhausted retries
+
+            def _dm_token(t):
                 if stop.is_set():
-                    break
+                    return
                 tok = t.get('token', '')
                 uname = t.get('display_name') or t.get('username') or tok[:12]
                 if not tok:
-                    continue
+                    return
                 _log_action(identifier, 'mass_dm', f'── {uname} ──', 'cyan')
 
                 # Phase 1: DMs
@@ -3330,39 +3359,31 @@ def manager_action(identifier):
                         channels = [c for c in r.json() if c.get('type') in (1, 3)]
                         for ch in channels:
                             if stop.is_set():
-                                break
-                            # Retry up to 5 times on 429
-                            for attempt in range(5):
-                                pr = _discord_post(tok, f'/channels/{ch["id"]}/messages', {'content': message})
-                                if pr.status_code == 200:
-                                    _inc_action_stat(identifier, 'mass_dm', 'dm_sent')
-                                    _log_action(identifier, 'mass_dm', f'  ✓ DM {ch["id"]}', 'green')
-                                    time.sleep(0.4)  # 0.4s delay after successful send
-                                    break
-                                elif pr.status_code == 401:
-                                    _inc_action_stat(identifier, 'mass_dm', 'dead')
-                                    _log_action(identifier, 'mass_dm', f'  💀 {uname} dead', 'red')
-                                    break  # Exit DM phase for this token
-                                elif pr.status_code == 403:
-                                    _inc_action_stat(identifier, 'mass_dm', 'blocked')
-                                    _log_action(identifier, 'mass_dm', f'  🚫 DM blocked', 'dim')
-                                    break  # No delay on 403, move to next channel
-                                elif pr.status_code == 429:
-                                    wait = pr.json().get('retry_after', 5) + 0.3
-                                    _inc_action_stat(identifier, 'mass_dm', 'ratelimit')
-                                    _log_action(identifier, 'mass_dm', f'  ⏳ rate-limited {wait:.1f}s (attempt {attempt+1}/5)', 'yellow')
-                                    time.sleep(wait)
-                                    if attempt == 4:  # Last attempt failed
-                                        _inc_action_stat(identifier, 'mass_dm', 'failed')
-                                        _log_action(identifier, 'mass_dm', f'  ✗ Max retries reached', 'red')
-                                else:
-                                    _inc_action_stat(identifier, 'mass_dm', 'failed')
-                                    _log_action(identifier, 'mass_dm', f'  ✗ {pr.status_code}', 'red')
-                                    break
-                            if pr.status_code == 401:  # Token dead, skip to next token
-                                break
-                except Exception as e:
-                    _log_action(identifier, 'mass_dm', f'  ✗ DM error: {e}', 'red')
+                                return
+                            result = _send_with_retry(tok, f'/channels/{ch["id"]}/messages',
+                                                     {'content': message}, f'DM {ch["id"]}')
+                            if result == 'ok':
+                                _inc_action_stat(identifier, 'mass_dm', 'dm_sent')
+                                _log_action(identifier, 'mass_dm', f'  ✓ DM {ch["id"]}', 'green')
+                                time.sleep(0.4)
+                            elif result == 'dead':
+                                _inc_action_stat(identifier, 'mass_dm', 'dead')
+                                _log_action(identifier, 'mass_dm', f'  💀 {uname} dead', 'red')
+                                return
+                            elif result == 'blocked':
+                                _inc_action_stat(identifier, 'mass_dm', 'blocked')
+                                # 0 delay — 403 doesn't cost rate limit
+                            elif result == 'stopped':
+                                return
+                            else:
+                                _inc_action_stat(identifier, 'mass_dm', 'failed')
+                                time.sleep(0.4)
+                    elif r.status_code == 401:
+                        _inc_action_stat(identifier, 'mass_dm', 'dead')
+                        _log_action(identifier, 'mass_dm', f'  💀 {uname} dead', 'red')
+                        return
+                except Exception:
+                    pass
 
                 # Phase 2: Guild channels
                 try:
@@ -3370,66 +3391,51 @@ def manager_action(identifier):
                     if r2.status_code == 200:
                         for guild in r2.json():
                             if stop.is_set():
-                                break
+                                return
                             gid = guild['id']
-                            rc = _discord_get(tok, f'/guilds/{gid}/channels')
+                            try:
+                                rc = _discord_get(tok, f'/guilds/{gid}/channels')
+                            except Exception:
+                                continue
                             if rc.status_code != 200:
                                 continue
                             text_chs = [c for c in rc.json() if c.get('type') in (0, 5)]
                             for ch in text_chs:
                                 if stop.is_set():
-                                    break
-                                # Retry up to 5 times on 429
-                                for attempt in range(5):
-                                    pr = _discord_post(tok, f'/channels/{ch["id"]}/messages', {'content': f'@everyone {message}'})
-                                    if pr.status_code == 200:
-                                        _inc_action_stat(identifier, 'mass_dm', 'guild_sent')
-                                        _log_action(identifier, 'mass_dm', f'  ✓ #{ch.get("name","?")}', 'green')
-                                        time.sleep(0.4)  # 0.4s delay after successful send
-                                        break
-                                    elif pr.status_code == 401:
-                                        _inc_action_stat(identifier, 'mass_dm', 'dead')
-                                        _log_action(identifier, 'mass_dm', f'  💀 dead', 'red')
-                                        break
-                                    elif pr.status_code == 403:
-                                        _inc_action_stat(identifier, 'mass_dm', 'blocked')
-                                        _log_action(identifier, 'mass_dm', f'  🚫 No permission', 'dim')
-                                        break  # No delay on 403
-                                    elif pr.status_code == 429:
-                                        wait = pr.json().get('retry_after', 5) + 0.3
-                                        _inc_action_stat(identifier, 'mass_dm', 'ratelimit')
-                                        if wait > 120:
-                                            _log_action(identifier, 'mass_dm', f'  🚫 rate-limited {wait:.0f}s — skip guild', 'red')
-                                            break
-                                        _log_action(identifier, 'mass_dm', f'  ⏳ {wait:.1f}s (attempt {attempt+1}/5)', 'yellow')
-                                        time.sleep(wait)
-                                        if attempt == 4:  # Last attempt
-                                            _inc_action_stat(identifier, 'mass_dm', 'failed')
-                                            _log_action(identifier, 'mass_dm', f'  ✗ Max retries', 'red')
-                                    elif pr.status_code == 400:
-                                        # Retry without @everyone
-                                        _discord_post(tok, f'/channels/{ch["id"]}/messages', {'content': message})
-                                        time.sleep(0.4)
-                                        break
-                                    else:
-                                        _inc_action_stat(identifier, 'mass_dm', 'failed')
-                                        _log_action(identifier, 'mass_dm', f'  ✗ {pr.status_code}', 'red')
-                                        break
-                                if pr.status_code == 401:  # Token dead, exit guild phase
-                                    break
-                            if pr.status_code == 401:  # Token dead, exit to next token
-                                break
-                except Exception as e:
-                    _log_action(identifier, 'mass_dm', f'  ✗ Guild error: {e}', 'red')
+                                    return
+                                result = _send_with_retry(tok, f'/channels/{ch["id"]}/messages',
+                                                         {'content': f'@everyone {message}'}, f'#{ch.get("name","?")}')
+                                if result == 'ok':
+                                    _inc_action_stat(identifier, 'mass_dm', 'guild_sent')
+                                    _log_action(identifier, 'mass_dm', f'  ✓ #{ch.get("name","?")}', 'green')
+                                    time.sleep(0.4)
+                                elif result == 'dead':
+                                    _inc_action_stat(identifier, 'mass_dm', 'dead')
+                                    _log_action(identifier, 'mass_dm', f'  💀 dead', 'red')
+                                    return
+                                elif result == 'blocked':
+                                    _inc_action_stat(identifier, 'mass_dm', 'blocked')
+                                    # 0 delay
+                                elif result == 'stopped':
+                                    return
+                                else:
+                                    _inc_action_stat(identifier, 'mass_dm', 'failed')
+                                    time.sleep(0.4)
+                except Exception:
+                    pass
 
                 _inc_action_stat(identifier, 'mass_dm', 'tokens_done')
 
+            # ALL tokens at once — one thread per token
+            with ThreadPoolExecutor(max_workers=len(valid)) as pool:
+                pool.map(_dm_token, valid)
+
             stats = _get_action_stats(identifier, 'mass_dm')
-            _log_action(identifier, 'mass_dm', f'═══ Done · {stats.get("guild_sent",0)} guild + {stats.get("dm_sent",0)} DMs ═══', 'accent')
+            _log_action(identifier, 'mass_dm', f'═══ Done · {stats.get("guild_sent",0)} guild + {stats.get("dm_sent",0)} DMs · {stats.get("blocked",0)} blocked ═══', 'accent')
             _finish_action(identifier, 'mass_dm', gen)
 
         _action_pool.submit(_mass_dm_worker)
-        return jsonify({'ok': True, 'message': f'Mass DM started on {len(valid)} tokens'})
+        return jsonify({'ok': True, 'message': f'Mass DM started on {len(valid)} tokens (all parallel)'})
 
     elif action == 'channel_spam':
         channel_id = data.get('channel_id', '').strip()
