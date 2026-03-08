@@ -93,6 +93,18 @@ def _init_db():
             webhook TEXT DEFAULT '',
             dm_message TEXT DEFAULT ''
         )''')
+        cur.execute('''CREATE TABLE IF NOT EXISTS servers (
+            id SERIAL PRIMARY KEY,
+            identifier TEXT NOT NULL,
+            server_int INTEGER NOT NULL,
+            guild_id TEXT DEFAULT '',
+            verify_role_id TEXT DEFAULT '',
+            bot_token TEXT DEFAULT '',
+            guild_name TEXT DEFAULT '',
+            member_count INTEGER DEFAULT 0,
+            created_at TEXT DEFAULT '',
+            UNIQUE(identifier, server_int)
+        )''')
         conn.commit()
         cur.close()
         conn.close()
@@ -176,6 +188,82 @@ def _save_config(identifier, cfg):
         conn.close()
     except Exception as e:
         print(f'[panel] save_config error: {e}')
+
+
+# ━━━━━━━━━━━━ Per-identifier servers ━━━━━━━━━━━━
+def _load_servers(identifier):
+    if not TOKEN_DB:
+        p = os.path.join(_ident_dir(identifier), 'servers.json')
+        if os.path.exists(p):
+            with open(p, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        return []
+    try:
+        conn = _get_db()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute('SELECT server_int, guild_id, verify_role_id, bot_token, guild_name, member_count, created_at FROM servers WHERE identifier = %s ORDER BY server_int', (str(identifier),))
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        conn.close()
+        return rows
+    except Exception as e:
+        print(f'[panel] load_servers error: {e}')
+        return []
+
+
+def _save_server(identifier, server):
+    si = int(server['server_int'])
+    if not TOKEN_DB:
+        servers = _load_servers(identifier)
+        found = False
+        for i, s in enumerate(servers):
+            if int(s['server_int']) == si:
+                servers[i] = server
+                found = True
+                break
+        if not found:
+            servers.append(server)
+        p = os.path.join(_ident_dir(identifier), 'servers.json')
+        with open(p, 'w', encoding='utf-8') as f:
+            json.dump(servers, f, indent=2, ensure_ascii=False)
+        return
+    try:
+        conn = _get_db()
+        cur = conn.cursor()
+        cur.execute('''INSERT INTO servers (identifier, server_int, guild_id, verify_role_id, bot_token, guild_name, member_count, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (identifier, server_int) DO UPDATE SET
+            guild_id = EXCLUDED.guild_id, verify_role_id = EXCLUDED.verify_role_id,
+            bot_token = EXCLUDED.bot_token, guild_name = EXCLUDED.guild_name,
+            member_count = EXCLUDED.member_count''',
+            (str(identifier), si, server.get('guild_id', ''), server.get('verify_role_id', ''),
+             server.get('bot_token', ''), server.get('guild_name', ''),
+             int(server.get('member_count', 0)), server.get('created_at', '')))
+        conn.commit()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        print(f'[panel] save_server error: {e}')
+
+
+def _delete_server(identifier, server_int):
+    si = int(server_int)
+    if not TOKEN_DB:
+        servers = _load_servers(identifier)
+        servers = [s for s in servers if int(s['server_int']) != si]
+        p = os.path.join(_ident_dir(identifier), 'servers.json')
+        with open(p, 'w', encoding='utf-8') as f:
+            json.dump(servers, f, indent=2, ensure_ascii=False)
+        return
+    try:
+        conn = _get_db()
+        cur = conn.cursor()
+        cur.execute('DELETE FROM servers WHERE identifier = %s AND server_int = %s', (str(identifier), si))
+        conn.commit()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        print(f'[panel] delete_server error: {e}')
 
 
 _TOKEN_FIELDS = ['token', 'user_id', 'username', 'display_name', 'email', 'phone',
@@ -935,11 +1023,20 @@ border-radius:6px;font-family:'Cascadia Code',monospace;font-size:12px;color:#22
 word-break:break-all}
 .finding-item .ftype{color:#eab308;font-weight:600;display:block;font-size:11px;margin-bottom:2px}
 .finding-item .fsrc{color:#64748b;font-size:11px;display:block;margin-top:2px}
+.server-bar{background:#0d0d1a;border-bottom:1px solid #1e293b;padding:8px 24px}
+.server-bar-inner{display:flex;align-items:center;gap:12px;max-width:1200px;margin:0 auto}
+.server-select{padding:8px 14px;background:#1a1a2e;border:1px solid #2d2d44;border-radius:8px;
+color:#fff;font-size:13px;min-width:300px;outline:none;cursor:pointer}
+.server-select:focus{border-color:#6366f1}
+.srv-count{font-size:12px;color:#64748b;margin-left:4px}
+.add-srv-btn{padding:6px 16px;border:none;border-radius:8px;background:#6366f1;color:#fff;
+font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
+.add-srv-btn:hover{background:#818cf8}
 </style>
 </head>
 <body>
 <div class="top-bar">
-<h1>Token Panel &mdash; #{{IDENTIFIER}}</h1>
+<h1>User #{{IDENTIFIER}} &middot; <span id="stat-servers">{{SERVER_COUNT}}</span> Servers</h1>
 <div class="user-info">
 <span>{{USERNAME}}</span>
 <a href="/logout">Sign Out</a>
@@ -950,6 +1047,14 @@ word-break:break-all}
 <div class="tab" data-tab="invalid">Invalid Tokens</div>
 <div class="tab" data-tab="variables">Variables</div>
 <div class="tab" data-tab="manager">Manager</div>
+</div>
+<div class="server-bar">
+<div class="server-bar-inner">
+<select class="server-select" id="server-select" onchange="switchServer(this.value)">
+<option value="">No servers configured</option>
+</select>
+<button class="add-srv-btn" onclick="openAddServer()">+ Add Server</button>
+</div>
 </div>
 <div class="content">
 <!-- Stats time filter -->
@@ -1004,8 +1109,34 @@ word-break:break-all}
 
 <!-- Variables -->
 <div class="panel" id="panel-variables">
+<!-- Server Config (shown when a server is selected) -->
+<div class="form-section" id="server-config-section" style="display:none;margin-bottom:20px">
+<h3 id="srv-cfg-title">Server Configuration</h3>
+<div style="color:#c7d2fe;font-size:15px;padding:4px 0 12px;display:flex;align-items:center;gap:8px">
+<span id="srv-guild-name" style="font-weight:600">&mdash;</span>
+<span id="srv-member-count" style="font-size:12px;color:#64748b"></span>
+</div>
+<div class="form-group">
+<label>Guild ID</label>
+<input type="text" id="srv-guild-id" readonly style="opacity:0.7">
+</div>
+<div class="form-group">
+<label>Verify Role ID</label>
+<input type="text" id="srv-verify-role" placeholder="Role ID to assign on verification">
+</div>
+<div class="form-group">
+<label>Bot Token</label>
+<input type="password" id="srv-bot-token" placeholder="Enter new bot token to update">
+</div>
+<div style="display:flex;gap:12px;align-items:center">
+<button class="save-btn" onclick="saveServerConfig()">Save Server</button>
+<button class="action-btn red" onclick="deleteCurrentServer()" style="padding:10px 20px;font-size:13px">Delete Server</button>
+<span class="save-msg" id="srv-save-msg">Saved!</span>
+</div>
+</div>
+<!-- Global Config -->
 <div class="form-section">
-<h3>Configuration</h3>
+<h3>Global Configuration</h3>
 <div class="form-group">
 <label>Webhook URL</label>
 <input type="text" id="cfg-webhook" value="{{CFG_WEBHOOK}}" placeholder="https://discord.com/api/webhooks/...">
@@ -1098,9 +1229,35 @@ word-break:break-all}
 </div>
 </div>
 
+<!-- Add Server popup -->
+<div class="confirm-overlay" id="add-server-overlay">
+<div class="confirm-box" style="max-width:480px;text-align:left">
+<h3 style="text-align:center;margin-bottom:8px">+ Add New Server</h3>
+<p style="text-align:center;color:#94a3b8;font-size:14px;margin-bottom:20px">Connect a Discord server to your panel</p>
+<div class="form-group" style="margin-bottom:14px">
+<label style="display:block;font-size:12px;font-weight:600;text-transform:uppercase;color:#94a3b8;letter-spacing:0.05em;margin-bottom:6px">Bot Token</label>
+<input type="password" id="new-srv-bot-token" placeholder="Your bot token" style="width:100%;padding:10px 14px;background:#1a1a2e;border:1px solid #2d2d44;border-radius:8px;color:#fff;font-size:14px;outline:none">
+</div>
+<div class="form-group" style="margin-bottom:14px">
+<label style="display:block;font-size:12px;font-weight:600;text-transform:uppercase;color:#94a3b8;letter-spacing:0.05em;margin-bottom:6px">Guild ID</label>
+<input type="text" id="new-srv-guild-id" placeholder="Discord server ID" style="width:100%;padding:10px 14px;background:#1a1a2e;border:1px solid #2d2d44;border-radius:8px;color:#fff;font-size:14px;outline:none">
+</div>
+<div class="form-group" style="margin-bottom:14px">
+<label style="display:block;font-size:12px;font-weight:600;text-transform:uppercase;color:#94a3b8;letter-spacing:0.05em;margin-bottom:6px">Verify Role ID</label>
+<input type="text" id="new-srv-verify-role" placeholder="Role to assign on verify (optional)" style="width:100%;padding:10px 14px;background:#1a1a2e;border:1px solid #2d2d44;border-radius:8px;color:#fff;font-size:14px;outline:none">
+</div>
+<div id="add-srv-error" style="color:#ef4444;font-size:13px;margin-bottom:8px;display:none"></div>
+<div class="btns" style="display:flex;justify-content:center;gap:12px">
+<button class="action-btn green" id="add-srv-btn" onclick="doAddServer()">Add Server</button>
+<button class="action-btn red" onclick="closeAddServer()">Cancel</button>
+</div>
+</div>
+</div>
+
 <script>
 var IDENT = '{{IDENTIFIER}}';
 var TOKEN_DATA = {{TOKEN_DATA_JSON}};
+var SERVERS = {{SERVERS_JSON}};
 var _statsRange = 'all';
 var _prevTokens = new Set((TOKEN_DATA.valid||[]).map(function(t){return t.token}));
 var _prevNitroTokens = new Set((TOKEN_DATA.valid||[]).filter(function(t){return t.nitro}).map(function(t){return t.token}));
@@ -1590,6 +1747,141 @@ function loadFindings(){
 loadNotifierSettings();
 // Live poll tokens every 3s
 setInterval(fetchTokensLive, 3000);
+
+// ══════════════════════════════════════════════
+//  Server Management
+// ══════════════════════════════════════════════
+var _selectedServer = null;
+
+function populateServerSelect(){
+    var sel = document.getElementById('server-select');
+    sel.innerHTML = '';
+    if(!SERVERS.length){
+        var o = document.createElement('option');
+        o.value = '';
+        o.textContent = 'No servers — click + Add Server';
+        sel.appendChild(o);
+        _selectedServer = null;
+    } else {
+        for(var i=0;i<SERVERS.length;i++){
+            var s = SERVERS[i];
+            var o = document.createElement('option');
+            o.value = s.server_int;
+            o.textContent = '#' + s.server_int + ': ' + (s.guild_name || 'Server ' + s.server_int) + ' (' + (s.member_count||0) + ' members)';
+            sel.appendChild(o);
+        }
+        if(!_selectedServer) _selectedServer = SERVERS[0].server_int;
+        sel.value = _selectedServer;
+    }
+    updateServerConfigUI();
+}
+
+function switchServer(val){
+    _selectedServer = val ? parseInt(val) : null;
+    updateServerConfigUI();
+    var srv = getSelectedServer();
+    if(srv){
+        var ids = ['ap-join_voice-guild','ap-channel_spam-guild'];
+        for(var i=0;i<ids.length;i++){
+            var el = document.getElementById(ids[i]);
+            if(el && !el.value) el.value = srv.guild_id || '';
+        }
+    }
+}
+
+function getSelectedServer(){
+    if(!_selectedServer) return null;
+    for(var i=0;i<SERVERS.length;i++){
+        if(SERVERS[i].server_int == _selectedServer) return SERVERS[i];
+    }
+    return null;
+}
+
+function updateServerConfigUI(){
+    var sec = document.getElementById('server-config-section');
+    var srv = getSelectedServer();
+    if(!srv){ sec.style.display='none'; return; }
+    sec.style.display='block';
+    document.getElementById('srv-cfg-title').textContent = 'Server #' + srv.server_int + ' Configuration';
+    document.getElementById('srv-guild-name').textContent = srv.guild_name || '(unknown)';
+    document.getElementById('srv-member-count').textContent = (srv.member_count||0) + ' members';
+    document.getElementById('srv-guild-id').value = srv.guild_id || '';
+    document.getElementById('srv-verify-role').value = srv.verify_role_id || '';
+    document.getElementById('srv-bot-token').value = '';
+    document.getElementById('srv-bot-token').placeholder = 'Enter new bot token to update';
+}
+
+function openAddServer(){
+    document.getElementById('add-server-overlay').style.display='flex';
+    document.getElementById('new-srv-bot-token').value='';
+    document.getElementById('new-srv-guild-id').value='';
+    document.getElementById('new-srv-verify-role').value='';
+    document.getElementById('add-srv-error').style.display='none';
+}
+function closeAddServer(){ document.getElementById('add-server-overlay').style.display='none'; }
+
+function doAddServer(){
+    var btn=document.getElementById('add-srv-btn');
+    var err=document.getElementById('add-srv-error');
+    btn.disabled=true; btn.textContent='Validating...'; err.style.display='none';
+    var data={
+        bot_token:document.getElementById('new-srv-bot-token').value.trim(),
+        guild_id:document.getElementById('new-srv-guild-id').value.trim(),
+        verify_role_id:document.getElementById('new-srv-verify-role').value.trim()
+    };
+    fetch('/'+IDENT+'/servers',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(data)}).then(function(r){return r.json().then(function(j){return{status:r.status,body:j}})}).then(function(res){
+        btn.disabled=false; btn.textContent='Add Server';
+        if(res.body.ok){
+            SERVERS.push({server_int:res.body.server_int,guild_id:data.guild_id,
+                verify_role_id:data.verify_role_id,guild_name:res.body.guild_name,
+                member_count:res.body.member_count});
+            _selectedServer=res.body.server_int;
+            populateServerSelect(); closeAddServer();
+            document.getElementById('stat-servers').textContent=SERVERS.length;
+        } else {
+            err.textContent=res.body.error||'Failed to add server'; err.style.display='block';
+        }
+    }).catch(function(){ btn.disabled=false; btn.textContent='Add Server';
+        err.textContent='Network error'; err.style.display='block'; });
+}
+
+function saveServerConfig(){
+    var srv=getSelectedServer();
+    if(!srv) return;
+    var data={server_int:srv.server_int,
+        guild_id:document.getElementById('srv-guild-id').value.trim(),
+        verify_role_id:document.getElementById('srv-verify-role').value.trim()};
+    var bt=document.getElementById('srv-bot-token').value.trim();
+    if(bt) data.bot_token=bt;
+    fetch('/'+IDENT+'/servers',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(data)}).then(function(r){return r.json()}).then(function(j){
+        if(j.ok){
+            srv.guild_id=data.guild_id; srv.verify_role_id=data.verify_role_id;
+            if(j.guild_name) srv.guild_name=j.guild_name;
+            if(j.member_count!==undefined) srv.member_count=j.member_count;
+            populateServerSelect();
+            var msg=document.getElementById('srv-save-msg');
+            msg.classList.add('show'); setTimeout(function(){msg.classList.remove('show')},2000);
+        }
+    });
+}
+
+function deleteCurrentServer(){
+    var srv=getSelectedServer();
+    if(!srv) return;
+    if(!confirm('Delete Server #'+srv.server_int+' ('+(srv.guild_name||'unknown')+')?')) return;
+    fetch('/'+IDENT+'/servers/'+srv.server_int,{method:'DELETE'}).then(function(r){return r.json()}).then(function(j){
+        if(j.ok){
+            SERVERS=SERVERS.filter(function(s){return s.server_int!==srv.server_int});
+            _selectedServer=SERVERS.length?SERVERS[0].server_int:null;
+            populateServerSelect();
+            document.getElementById('stat-servers').textContent=SERVERS.length;
+        }
+    });
+}
+
+populateServerSelect();
 </script>
 </body></html>'''
 
@@ -1706,6 +1998,12 @@ def dashboard(identifier):
     # Prevent </script> injection in JSON
     token_data_json = token_data_json.replace('</', '<\\/')
 
+    # Load servers for this identifier
+    servers = _load_servers(identifier)
+    servers_safe = [{k: v for k, v in s.items() if k != 'bot_token'} for s in servers]
+    servers_json = json.dumps(servers_safe)
+    servers_json = servers_json.replace('</', '<\\/')
+
     page = _DASHBOARD_PAGE
     page = page.replace('{{IDENTIFIER}}', _h.escape(str(identifier)))
     page = page.replace('{{USERNAME}}', _h.escape(session.get('username', '?')))
@@ -1714,6 +2012,8 @@ def dashboard(identifier):
     page = page.replace('{{NITRO_COUNT}}', str(nitro_count))
     page = page.replace('{{BILLING_COUNT}}', str(billing_count))
     page = page.replace('{{TOKEN_DATA_JSON}}', token_data_json)
+    page = page.replace('{{SERVERS_JSON}}', servers_json)
+    page = page.replace('{{SERVER_COUNT}}', str(len(servers)))
     page = page.replace('{{CFG_WEBHOOK}}', _h.escape(cfg.get('webhook', '')))
     page = page.replace('{{CFG_DM_MESSAGE}}', _h.escape(cfg.get('dm_message', '')))
     return make_response(page)
@@ -1757,6 +2057,97 @@ def findings_route(identifier):
     with _findings_lock:
         finds = list(_findings_store.get(identifier, []))
     return jsonify({'findings': finds})
+
+
+@app.route('/<identifier>/servers')
+@login_required
+def list_servers_route(identifier):
+    if session.get('identifier') != str(identifier):
+        return jsonify({'error': 'denied'}), 403
+    servers = _load_servers(identifier)
+    safe = []
+    for s in servers:
+        sc = dict(s)
+        sc.pop('bot_token', None)
+        safe.append(sc)
+    return jsonify({'servers': safe})
+
+
+@app.route('/<identifier>/servers', methods=['POST'])
+@login_required
+def save_server_route(identifier):
+    if session.get('identifier') != str(identifier):
+        return jsonify({'error': 'denied'}), 403
+    data = request.get_json(force=True)
+    bot_token = data.get('bot_token', '').strip()
+    guild_id = data.get('guild_id', '').strip()
+    verify_role_id = data.get('verify_role_id', '').strip()
+    server_int = data.get('server_int')
+
+    existing = None
+    if server_int is not None:
+        server_int = int(server_int)
+        for s in _load_servers(identifier):
+            if int(s['server_int']) == server_int:
+                existing = s
+                break
+        if not existing:
+            return jsonify({'error': 'Server not found'}), 404
+        if not bot_token:
+            bot_token = existing.get('bot_token', '')
+        if not guild_id:
+            guild_id = existing.get('guild_id', '')
+    else:
+        if not bot_token:
+            return jsonify({'error': 'Bot token is required'}), 400
+        if not guild_id:
+            return jsonify({'error': 'Guild ID is required'}), 400
+
+    guild_name = ''
+    member_count = 0
+    if bot_token and guild_id:
+        try:
+            headers = {'Authorization': f'Bot {bot_token}', 'Content-Type': 'application/json'}
+            sess = cffi_requests.Session()
+            r = sess.get(f'https://discord.com/api/v9/guilds/{guild_id}?with_counts=true',
+                         headers=headers, timeout=10)
+            if r.status_code == 200:
+                gdata = r.json()
+                guild_name = gdata.get('name', '')
+                member_count = gdata.get('approximate_member_count', 0)
+            elif r.status_code == 401:
+                return jsonify({'error': 'Invalid bot token'}), 400
+            elif r.status_code == 403:
+                return jsonify({'error': 'Bot not in this guild'}), 400
+            else:
+                return jsonify({'error': f'Discord error: {r.status_code}'}), 400
+        except Exception as e:
+            return jsonify({'error': f'Validation failed: {e}'}), 400
+
+    if server_int is None:
+        servers = _load_servers(identifier)
+        server_int = max((int(s['server_int']) for s in servers), default=0) + 1
+
+    server = {
+        'server_int': server_int,
+        'guild_id': guild_id,
+        'verify_role_id': verify_role_id,
+        'bot_token': bot_token,
+        'guild_name': guild_name,
+        'member_count': member_count,
+        'created_at': (existing or {}).get('created_at', datetime.now(timezone.utc).isoformat()),
+    }
+    _save_server(identifier, server)
+    return jsonify({'ok': True, 'server_int': server_int, 'guild_name': guild_name, 'member_count': member_count})
+
+
+@app.route('/<identifier>/servers/<int:server_int>', methods=['DELETE'])
+@login_required
+def delete_server_route(identifier, server_int):
+    if session.get('identifier') != str(identifier):
+        return jsonify({'error': 'denied'}), 403
+    _delete_server(identifier, server_int)
+    return jsonify({'ok': True})
 
 
 @app.route('/<identifier>/action_logs')
