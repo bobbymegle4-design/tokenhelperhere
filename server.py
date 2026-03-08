@@ -1397,8 +1397,7 @@ function closePanel(action){
 }
 
 var _logIdx = {};
-var _actionExpected = {};
-var _lastBtnState = {};
+var _actionDone = {};
 function startLogPoll(action){
     if(_pollTimers[action]) return;
     if(!_logIdx[action]) _logIdx[action] = 0;
@@ -1420,28 +1419,15 @@ function startLogPoll(action){
                 var el = document.getElementById('apstat-'+action+'-'+k);
                 if(el) el.textContent = stats[k];
             }
-            // Update button states: only on actual change, guarded by expected
-            if(j.running !== undefined){
-                var exp = _actionExpected[action];
-                if(exp === 'starting' && j.running) _actionExpected[action] = null;
-                else if(exp === 'stopping' && !j.running) _actionExpected[action] = null;
-                if(!_actionExpected[action]){
-                    var st = j.running ? 1 : 0;
-                    if(_lastBtnState[action] !== st){
-                        _lastBtnState[action] = st;
-                        var startBtn = document.getElementById('apstart-'+action);
-                        var stopBtn = document.getElementById('apstop-'+action);
-                        if(j.running){
-                            if(startBtn) startBtn.disabled = true;
-                            if(stopBtn) stopBtn.disabled = false;
-                        } else {
-                            if(startBtn) startBtn.disabled = false;
-                            if(stopBtn) stopBtn.disabled = true;
-                        }
-                    }
-                }
+            // Only detect finish (running went false) — set buttons to idle
+            if(j.running === false && !_actionDone[action]){
+                _actionDone[action] = true;
+                var startBtn = document.getElementById('apstart-'+action);
+                var stopBtn = document.getElementById('apstop-'+action);
+                if(startBtn) startBtn.disabled = false;
+                if(stopBtn) stopBtn.disabled = true;
+                if(logs.length > 0) fetchTokensLive();
             }
-            if(j.running === false && logs.length > 0) fetchTokensLive();
             if(document.getElementById('ap-overlay-'+action) &&
                document.getElementById('ap-overlay-'+action).style.display !== 'none'){
                 _pollTimers[action] = setTimeout(poll, 500);
@@ -1459,37 +1445,32 @@ function startAction(action){
     var params = def.getParams();
     params.action = action;
     params.token_limit = document.getElementById('aptok-'+action).value || '0';
-    // Clear console and reset log index
     var c = document.getElementById('apconsole-'+action);
     if(c) c.innerHTML = '';
     _logIdx[action] = 0;
-    // Reset stats
+    _actionDone[action] = false;
     for(var i=0;i<def.stats.length;i++){
         var el = document.getElementById('apstat-'+action+'-'+def.stats[i][0]);
         if(el) el.textContent = '0';
     }
     document.getElementById('apstart-'+action).disabled = true;
     document.getElementById('apstop-'+action).disabled = false;
-    _actionExpected[action] = 'starting';
-    _lastBtnState[action] = 1;
     fetch('/'+IDENT+'/action',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify(params)}).then(function(r){return r.json()}).then(function(j){
         if(j.error){
-            _actionExpected[action] = null;
             var c2 = document.getElementById('apconsole-'+action);
             if(c2){ c2.innerHTML += '<div><span class="c-red">Error: '+esc(j.error)+'</span></div>'; }
             document.getElementById('apstart-'+action).disabled = false;
             document.getElementById('apstop-'+action).disabled = true;
-            _lastBtnState[action] = 0;
+            _actionDone[action] = true;
         }
     });
 }
 
 function stopAction(action){
-    _actionExpected[action] = 'stopping';
+    document.getElementById('apstop-'+action).disabled = true;
     fetch('/'+IDENT+'/action',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({action:'stop',target:action})}).then(function(r){return r.json()});
-    document.getElementById('apstop-'+action).disabled = true;
 }
 
 function confirmAction(action,text){
@@ -2170,9 +2151,25 @@ def manager_action(identifier):
         gen = _new_action_gen(identifier, 'join_voice')
 
         def _voice_worker():
-            import websocket
+            import websocket as ws_lib
 
-            # If no channel_id, auto-detect voice channels and disperse
+            def _recv_json(ws, deadline=None):
+                """Recv frames, skip non-JSON."""
+                while True:
+                    if deadline and time.time() > deadline:
+                        raise TimeoutError("recv deadline")
+                    try:
+                        raw = ws.recv()
+                    except Exception:
+                        raise
+                    if not raw:
+                        continue
+                    try:
+                        return json.loads(raw)
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+
+            # Channel detection (same as before)
             target_channels = []
             if channel_id:
                 target_channels = [channel_id]
@@ -2205,7 +2202,6 @@ def manager_action(identifier):
                     _finish_action(identifier, 'join_voice', gen)
                     return
 
-            # Assign tokens to channels (round-robin if multiple)
             assignments = []
             for i, t in enumerate(valid):
                 ch = target_channels[i % len(target_channels)]
@@ -2216,199 +2212,151 @@ def manager_action(identifier):
                     count = sum(1 for _, c in assignments if c == ch_id_t)
                     _log_action(identifier, 'join_voice', f'  {ch_id_t}: {count} tokens', 'dim')
 
-            _log_action(identifier, 'join_voice', f'═══ Connecting {len(valid)} tokens (one by one) ═══', 'accent')
+            _log_action(identifier, 'join_voice', f'═══ Connecting {len(valid)} tokens ═══', 'accent')
 
-            active_conns = []  # [(gw_ws, voice_ws)]
-            hb_threads = []
+            active_ws = {}  # token_str -> ws
+            active_ws_lock = threading.Lock()
 
-            for t, vc_id in assignments:
-                if stop.is_set():
-                    break
+            def _connect_one(t, idx, vc_id):
+                """Connect one token — mirrors data_hub.py _connect_one_to exactly."""
                 tok = t.get('token', '')
                 uname = t.get('display_name') or t.get('username') or tok[:12]
-                gw = None
-                vws = None
+
+                # Evict old connection for this token
+                with active_ws_lock:
+                    old = active_ws.pop(tok, None)
+                if old:
+                    try: old.close()
+                    except: pass
+
                 try:
-                    # 1. Gateway connect + IDENTIFY
-                    gw = websocket.create_connection(
+                    ws = ws_lib.create_connection(
                         'wss://gateway.discord.gg/?v=9&encoding=json',
-                        header={'User-Agent': _UA, 'Origin': 'https://discord.com'},
-                        timeout=15
+                        header=[f'User-Agent: {_UA}', 'Origin: https://discord.com'],
+                        timeout=30
                     )
-                    hello = json.loads(gw.recv())
-                    hb_int = hello.get('d', {}).get('heartbeat_interval', 41250) / 1000
-                    gw.send(json.dumps({
-                        'op': 2,
-                        'd': {
-                            'token': tok, 'capabilities': 30717,
-                            'properties': {
-                                'os': 'Windows', 'browser': 'Chrome', 'device': '',
-                                'system_locale': 'en-US', 'browser_user_agent': _UA,
-                                'browser_version': '136.0.0.0', 'os_version': '10',
-                                'release_channel': 'stable', 'client_build_number': 368827
-                            },
-                            'presence': {'status': 'online', 'since': 0, 'activities': [], 'afk': False},
-                            'compress': False
-                        }
-                    }))
-                    # 2. Wait for READY
-                    user_id = None
-                    gw_session = None
-                    gw.settimeout(10)
-                    for _ in range(20):
-                        msg = json.loads(gw.recv())
-                        if msg.get('t') == 'READY':
-                            user_id = msg['d']['user']['id']
-                            gw_session = msg['d']['session_id']
+                    hello = _recv_json(ws, deadline=time.time() + 15)
+                    hb = hello.get('d', {}).get('heartbeat_interval', 41250) / 1000
+
+                    ws.send(json.dumps({'op': 2, 'd': {
+                        'token': tok, 'capabilities': 30717,
+                        'properties': {
+                            'os': 'Windows', 'browser': 'Chrome', 'device': '',
+                            'system_locale': 'en-US', 'browser_user_agent': _UA,
+                            'browser_version': '136.0.0.0', 'os_version': '10',
+                            'release_channel': 'stable', 'client_build_number': 368827
+                        },
+                        'presence': {'status': 'online', 'since': 0, 'activities': [], 'afk': False},
+                        'compress': False
+                    }}))
+
+                    # Wait for READY
+                    seq = None
+                    deadline_r = time.time() + 20
+                    ready = False
+                    while time.time() < deadline_r:
+                        d = _recv_json(ws, deadline=deadline_r)
+                        if d.get('s') is not None: seq = d['s']
+                        if d.get('t') == 'READY':
+                            ready = True
                             break
-                    if not user_id:
-                        raise Exception('Auth failed')
+                    if not ready:
+                        ws.close()
+                        _inc_action_stat(identifier, 'join_voice', 'failed')
+                        _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} READY timeout', 'red')
+                        return
 
-                    # 3. Send voice state update (op 4)
-                    gw.send(json.dumps({
-                        'op': 4,
-                        'd': {'guild_id': guild_id, 'channel_id': vc_id,
-                              'self_mute': False, 'self_deaf': False}
-                    }))
+                    # Voice state update (op 4)
+                    ws.send(json.dumps({'op': 4, 'd': {
+                        'guild_id': guild_id, 'channel_id': vc_id,
+                        'self_mute': False, 'self_deaf': False, 'self_video': False
+                    }}))
 
-                    # 4. Wait for VOICE_STATE_UPDATE + VOICE_SERVER_UPDATE
-                    voice_session = None
-                    voice_token = None
-                    voice_endpoint = None
-                    seq_val = None
-                    gw.settimeout(10)
-                    for _ in range(30):
-                        msg = json.loads(gw.recv())
-                        if msg.get('s'):
-                            seq_val = msg['s']
-                        if msg.get('t') == 'VOICE_STATE_UPDATE':
-                            d = msg.get('d', {})
-                            if str(d.get('user_id')) == str(user_id):
-                                voice_session = d.get('session_id')
-                        elif msg.get('t') == 'VOICE_SERVER_UPDATE':
-                            d = msg.get('d', {})
-                            voice_token = d.get('token')
-                            voice_endpoint = d.get('endpoint')
-                        if voice_session and voice_token and voice_endpoint:
-                            break
-                    if not voice_endpoint or not voice_token:
-                        raise Exception('Voice server info not received')
+                    # Wait for VOICE_STATE_UPDATE confirming channel_id
+                    deadline_v = time.time() + 15
+                    joined = False
+                    while time.time() < deadline_v:
+                        d = _recv_json(ws, deadline=deadline_v)
+                        if d.get('s') is not None: seq = d['s']
+                        if d.get('t') == 'VOICE_STATE_UPDATE':
+                            vd = d.get('d', {})
+                            if str(vd.get('channel_id')) == str(vc_id):
+                                joined = True
+                                break
+                        if d.get('op') in (7, 9):
+                            ws.close()
+                            _inc_action_stat(identifier, 'join_voice', 'failed')
+                            _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} kicked/invalidated', 'red')
+                            return
 
-                    # 5. Connect to voice server
-                    ep = voice_endpoint.replace(':443', '')
-                    vws = websocket.create_connection(f'wss://{ep}?v=4', timeout=10)
-                    v_hello = json.loads(vws.recv())
-                    v_hb_int = v_hello.get('d', {}).get('heartbeat_interval', 13750) / 1000
+                    if not joined:
+                        ws.close()
+                        _inc_action_stat(identifier, 'join_voice', 'failed')
+                        _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} VC join not confirmed', 'red')
+                        return
 
-                    # 6. Voice identify (op 0)
-                    vws.send(json.dumps({
-                        'op': 0,
-                        'd': {
-                            'server_id': guild_id,
-                            'user_id': user_id,
-                            'session_id': voice_session or gw_session,
-                            'token': voice_token
-                        }
-                    }))
-
-                    # 7. Wait for voice READY (op 2)
-                    vws.settimeout(10)
-                    v_ready = None
-                    for _ in range(10):
-                        vr = json.loads(vws.recv())
-                        if vr.get('op') == 2:
-                            v_ready = vr
-                            break
-                    if not v_ready:
-                        raise Exception('Voice ready not received')
-
-                    # 8. Select protocol (op 1)
-                    modes = v_ready.get('d', {}).get('modes', [])
-                    mode = 'xsalsa20_poly1305' if 'xsalsa20_poly1305' in modes else (modes[0] if modes else 'xsalsa20_poly1305')
-                    vws.send(json.dumps({
-                        'op': 1,
-                        'd': {
-                            'protocol': 'udp',
-                            'data': {
-                                'address': '0.0.0.0',
-                                'port': 0,
-                                'mode': mode
-                            }
-                        }
-                    }))
-
-                    # Successfully connected — start heartbeat thread
-                    active_conns.append((gw, vws))
-                    seq_ref = [seq_val]
-
-                    def _hb(g=gw, v=vws, gi=hb_int, vi=v_hb_int, sr=seq_ref, s=stop):
-                        last_g = last_v = time.time()
-                        while not s.is_set():
-                            now = time.time()
-                            if now - last_g >= gi:
-                                try:
-                                    g.send(json.dumps({'op': 1, 'd': sr[0]}))
-                                except Exception:
-                                    break
-                                last_g = now
-                            if now - last_v >= vi:
-                                try:
-                                    v.send(json.dumps({'op': 3, 'd': int(now * 1000)}))
-                                except Exception:
-                                    break
-                                last_v = now
-                            try:
-                                g.settimeout(1.0)
-                                d = json.loads(g.recv())
-                                if d.get('s'):
-                                    sr[0] = d['s']
-                            except Exception:
-                                pass
-                            time.sleep(1)
-
-                    ht = threading.Thread(target=_hb, daemon=True)
-                    ht.start()
-                    hb_threads.append(ht)
-
+                    with active_ws_lock:
+                        active_ws[tok] = ws
                     _inc_action_stat(identifier, 'join_voice', 'connected')
-                    _log_action(identifier, 'join_voice', f'  ✓ {uname} → {vc_id}', 'green')
+                    _log_action(identifier, 'join_voice', f'  [{idx}] ✓ {uname} in VC ({vc_id})', 'green')
+
+                    # Heartbeat loop — keep alive until stop
+                    next_hb = time.time() + hb
+                    while not stop.is_set():
+                        try:
+                            now = time.time()
+                            if now >= next_hb:
+                                ws.send(json.dumps({'op': 1, 'd': seq}))
+                                next_hb = now + hb
+                            ws.settimeout(min(5.0, max(0.5, next_hb - time.time())))
+                            try:
+                                raw = ws.recv()
+                            except Exception as recv_err:
+                                err_s = str(recv_err).lower()
+                                if 'timed out' in err_s or 'timeout' in err_s:
+                                    continue
+                                raise
+                            if not raw:
+                                continue
+                            try:
+                                d = json.loads(raw)
+                            except (json.JSONDecodeError, ValueError):
+                                continue
+                            if d.get('s') is not None: seq = d['s']
+                            if d.get('op') == 1:
+                                ws.send(json.dumps({'op': 1, 'd': seq}))
+                                next_hb = time.time() + hb
+                            elif d.get('op') in (7, 9):
+                                break
+                        except:
+                            break
+
+                    with active_ws_lock:
+                        active_ws.pop(tok, None)
+                    try: ws.close()
+                    except: pass
+                    _log_action(identifier, 'join_voice', f'  [{idx}] · {uname} disconnected', 'dim')
 
                 except Exception as e:
                     _inc_action_stat(identifier, 'join_voice', 'failed')
-                    _log_action(identifier, 'join_voice', f'  ✗ {uname} — {str(e)[:80]}', 'red')
-                    try:
-                        if vws: vws.close()
-                    except Exception:
-                        pass
-                    try:
-                        if gw: gw.close()
-                    except Exception:
-                        pass
+                    _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname}: {e}', 'red')
 
-                time.sleep(0.3)  # stagger between tokens
+            # Spawn one thread per token with 0.4s stagger (matches data_hub.py)
+            threads = []
+            for idx, (t, vc_id) in enumerate(assignments):
+                if stop.is_set():
+                    break
+                th = threading.Thread(target=_connect_one, args=(t, idx + 1, vc_id), daemon=True)
+                th.start()
+                threads.append(th)
+                time.sleep(0.4)
 
-            connected = _get_action_stats(identifier, 'join_voice').get('connected', 0)
-            _log_action(identifier, 'join_voice', f'═══ {connected} in voice · Holding until Stop ═══', 'accent')
+            # Wait for all threads to finish (they run until stop)
+            for th in threads:
+                th.join()
 
-            # Hold connections alive until stop
-            while not stop.is_set():
-                time.sleep(1)
-
-            # Cleanup all connections
-            _log_action(identifier, 'join_voice', 'Disconnecting all...', 'yellow')
-            for g, v in active_conns:
-                try:
-                    g.close()
-                except Exception:
-                    pass
-                try:
-                    v.close()
-                except Exception:
-                    pass
-            for ht in hb_threads:
-                ht.join(timeout=3)
-
-            _log_action(identifier, 'join_voice', '═══ All disconnected ═══', 'accent')
+            stats = _get_action_stats(identifier, 'join_voice')
+            _log_action(identifier, 'join_voice', f'═══ All disconnected · {stats.get("connected",0)} were connected ═══', 'accent')
             _finish_action(identifier, 'join_voice', gen)
 
         _action_pool.submit(_voice_worker)
