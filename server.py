@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from flask import (Flask, request, session, redirect, make_response,
                    jsonify, abort)
 from curl_cffi import requests as cffi_requests
+import requests as plain_requests
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
@@ -2156,9 +2157,10 @@ def save_server_route(identifier):
     member_count = 0
     if bot_token and guild_id:
         try:
-            sess = _get_session()
-            r = sess.get(f'https://discord.com/api/v9/guilds/{guild_id}?with_counts=true',
-                         headers={'Authorization': f'Bot {bot_token}', 'Content-Type': 'application/json'},
+            r = plain_requests.get(f'https://discord.com/api/v9/guilds/{guild_id}?with_counts=true',
+                         headers={'Authorization': f'Bot {bot_token}',
+                                  'User-Agent': 'DiscordBot (https://restorecordverify.info, 1.0)',
+                                  'Content-Type': 'application/json'},
                          timeout=10)
             print(f'[servers] Bot token validate: guild={guild_id} status={r.status_code}')
             if r.status_code == 200:
@@ -3072,7 +3074,6 @@ def api_assign_role(identifier, server_int):
         return jsonify({'error': 'server not fully configured'}), 400
     # Assign the role via Discord API — bot token stays on this server
     try:
-        sess = _get_session()
         url = f'https://discord.com/api/v9/guilds/{guild_id}/members/{user_id}/roles/{role_id}'
         h = {
             'Authorization': f'Bot {bot_token}',
@@ -3082,12 +3083,11 @@ def api_assign_role(identifier, server_int):
         }
         for attempt in range(3):
             try:
-                r = sess.put(url, headers=h, timeout=10)
+                r = plain_requests.put(url, headers=h, timeout=10)
             except Exception as net_err:
                 print(f'[api-role] Network error attempt {attempt+1}/3: {net_err}')
                 if attempt < 2:
                     import time; time.sleep(2 * (attempt + 1))
-                    sess = _get_session()
                     continue
                 return jsonify({'error': 'network error'}), 502
             if r.status_code in (200, 204):
@@ -3102,7 +3102,6 @@ def api_assign_role(identifier, server_int):
             elif r.status_code in (500, 502, 503, 504):
                 if attempt < 2:
                     import time; time.sleep(2 * (attempt + 1))
-                    sess = _get_session()
                     continue
                 return jsonify({'error': f'discord error {r.status_code}'}), 502
             else:
