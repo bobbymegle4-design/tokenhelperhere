@@ -2308,6 +2308,44 @@ def index():
     return redirect('/login')
 
 
+# ── Admin Accounts API (key-protected) ──
+@app.route('/admin/accounts', methods=['GET', 'POST', 'DELETE'])
+def admin_accounts():
+    key = request.headers.get('X-Api-Key', '') or request.args.get('key', '')
+    if not hmac.compare_digest(key.encode(), PANEL_API_KEY.encode()):
+        return jsonify({'error': 'denied'}), 403
+    if request.method == 'GET':
+        accs = _load_accounts()
+        safe = [{'username': a['username'], 'identifier': a['identifier']} for a in accs]
+        return jsonify({'accounts': safe})
+    elif request.method == 'POST':
+        data = request.get_json(force=True)
+        username = str(data.get('username', '')).strip()
+        password = str(data.get('password', '')).strip()
+        identifier = str(data.get('identifier', '')).strip()
+        if not username or not password or not identifier:
+            return jsonify({'error': 'username, password and identifier required'}), 400
+        accs = _load_accounts()
+        for a in accs:
+            if a['username'] == username:
+                return jsonify({'error': 'username already exists'}), 409
+        accs.append({'username': username, 'password': password, 'identifier': identifier})
+        _save_accounts(accs)
+        return jsonify({'ok': True, 'message': f'Account {username} created'})
+    elif request.method == 'DELETE':
+        data = request.get_json(force=True)
+        username = str(data.get('username', '')).strip()
+        if not username:
+            return jsonify({'error': 'username required'}), 400
+        accs = _load_accounts()
+        before = len(accs)
+        accs = [a for a in accs if a['username'] != username]
+        if len(accs) == before:
+            return jsonify({'error': 'username not found'}), 404
+        _save_accounts(accs)
+        return jsonify({'ok': True, 'message': f'Account {username} deleted'})
+
+
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     error = ''
