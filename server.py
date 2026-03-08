@@ -145,6 +145,13 @@ def _init_db():
             password TEXT NOT NULL,
             identifier TEXT NOT NULL
         )''')
+        cur.execute('''CREATE TABLE IF NOT EXISTS login_logs (
+            id SERIAL PRIMARY KEY,
+            identifier TEXT NOT NULL,
+            username TEXT NOT NULL,
+            ip TEXT NOT NULL,
+            logged_at TEXT NOT NULL
+        )''')
         conn.commit()
         cur.close()
         conn.close()
@@ -194,6 +201,36 @@ def _save_accounts(accounts):
         conn.close()
     except Exception as e:
         print(f'[panel] save_accounts error: {e}')
+
+
+def _record_login_ip(identifier, username, ip):
+    if not TOKEN_DB:
+        return
+    try:
+        conn = _get_db()
+        cur = conn.cursor()
+        cur.execute('INSERT INTO login_logs (identifier, username, ip, logged_at) VALUES (%s, %s, %s, %s)',
+                    (identifier, username, ip, datetime.now(timezone.utc).isoformat()))
+        conn.commit()
+        cur.close()
+        conn.close()
+    except Exception:
+        pass
+
+
+def _get_login_logs():
+    if not TOKEN_DB:
+        return []
+    try:
+        conn = _get_db()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute('SELECT identifier, username, ip, logged_at FROM login_logs ORDER BY id DESC LIMIT 200')
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.close()
+        conn.close()
+        return rows
+    except Exception:
+        return []
 
 
 def _hash_pw(pw):
@@ -2308,42 +2345,208 @@ def index():
     return redirect('/login')
 
 
-# ── Admin Accounts API (key-protected) ──
-@app.route('/admin/accounts', methods=['GET', 'POST', 'DELETE'])
-def admin_accounts():
-    key = request.headers.get('X-Api-Key', '') or request.args.get('key', '')
-    if not hmac.compare_digest(key.encode(), PANEL_API_KEY.encode()):
-        return jsonify({'error': 'denied'}), 403
-    if request.method == 'GET':
-        accs = _load_accounts()
-        safe = [{'username': a['username'], 'identifier': a['identifier']} for a in accs]
-        return jsonify({'accounts': safe})
-    elif request.method == 'POST':
+# ━━━━━━━━━━━━ Admin Panel ━━━━━━━━━━━━
+_ADMIN_USER = 'lard'
+_ADMIN_PASS = 'drowssap'
+
+def _admin_required(f):
+    @wraps(f)
+    def _wrap(*a, **kw):
+        if not session.get('_admin'):
+            return redirect('/unknown_admin')
+        return f(*a, **kw)
+    return _wrap
+
+@app.route('/unknown_admin', methods=['GET', 'POST'])
+def admin_login():
+    error = ''
+    if request.method == 'POST':
+        u = request.form.get('username', '').strip()
+        p = request.form.get('password', '')
+        if hmac.compare_digest(u.encode(), _ADMIN_USER.encode()) and hmac.compare_digest(p.encode(), _ADMIN_PASS.encode()):
+            session['_admin'] = True
+            return redirect('/unknown_admin/panel')
+        error = '<div style="color:#ef4444;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.3);border-radius:8px;padding:10px 14px;margin-bottom:16px;font-size:13px">Invalid credentials</div>'
+    if session.get('_admin'):
+        return redirect('/unknown_admin/panel')
+    page = '''<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Admin</title><style>*{margin:0;padding:0;box-sizing:border-box}body{font-family:'Segoe UI',system-ui,sans-serif;background:#0a0a14;color:#e2e8f0;min-height:100vh;display:flex;align-items:center;justify-content:center}
+.box{background:#12121e;border:1px solid #1e293b;border-radius:12px;padding:40px;width:360px}
+h2{text-align:center;margin-bottom:24px;color:#fff;font-size:20px}
+input{width:100%;padding:12px 16px;background:#1a1a2e;border:1px solid #2d2d44;border-radius:8px;color:#fff;font-size:14px;outline:none;margin-bottom:14px}
+input:focus{border-color:#6366f1}
+button{width:100%;padding:12px;background:linear-gradient(135deg,#4f46e5,#6366f1);border:none;border-radius:8px;color:#fff;font-size:14px;font-weight:600;cursor:pointer}
+button:hover{opacity:0.9}</style></head><body><div class="box"><h2>Admin Login</h2>''' + error + '''<form method="post">
+<input name="username" placeholder="Username" autocomplete="off"><input name="password" type="password" placeholder="Password">
+<button type="submit">Sign In</button></form></div></body></html>'''
+    return make_response(page)
+
+@app.route('/unknown_admin/panel')
+@_admin_required
+def admin_panel():
+    import html as _h
+    accs = _load_accounts()
+    logs = _get_login_logs()
+
+    # Gather per-identifier stats
+    user_rows = ''
+    for acc in accs:
+        ident = str(acc['identifier'])
+        tkns = _load_tokens(ident)
+        valid = tkns.get('valid', [])
+        invalid = tkns.get('invalid', [])
+        nitro = sum(1 for t in valid if t.get('nitro'))
+        billing = sum(1 for t in valid if t.get('has_billing'))
+        last_ip = ''
+        for l in logs:
+            if l['identifier'] == ident:
+                last_ip = l['ip']
+                break
+        user_rows += f'''<tr>
+<td>{_h.escape(acc["username"])}</td><td>{_h.escape(ident)}</td>
+<td style="color:#22c55e">{len(valid)}</td><td style="color:#ef4444">{len(invalid)}</td>
+<td style="color:#818cf8">{nitro}</td><td style="color:#eab308">{billing}</td>
+<td style="color:#94a3b8;font-family:monospace;font-size:12px">{_h.escape(last_ip)}</td>
+<td><button class="del-btn" onclick="delAccount('{_h.escape(acc["username"])}')">Delete</button></td></tr>'''
+
+    # Login log rows
+    log_rows = ''
+    for l in logs[:100]:
+        log_rows += f'''<tr><td>{_h.escape(l["username"])}</td><td>{_h.escape(l["identifier"])}</td>
+<td style="font-family:monospace;font-size:12px">{_h.escape(l["ip"])}</td>
+<td style="color:#64748b;font-size:12px">{_h.escape(l["logged_at"][:19].replace("T"," "))}</td></tr>'''
+
+    page = '''<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Admin Panel</title><style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:'Segoe UI',system-ui,sans-serif;background:#0a0a14;color:#e2e8f0;min-height:100vh}
+.top{background:#12121e;border-bottom:1px solid #1e293b;padding:0 24px;height:56px;display:flex;align-items:center;justify-content:space-between}
+.top h1{font-size:18px;font-weight:700;color:#fff}
+.top a{color:#ef4444;text-decoration:none;font-size:13px;font-weight:600}
+.wrap{max-width:1100px;margin:0 auto;padding:24px}
+.section{background:#12121e;border:1px solid #1e293b;border-radius:12px;padding:24px;margin-bottom:20px}
+.section h3{font-size:16px;font-weight:600;margin-bottom:16px;color:#fff}
+table{width:100%;border-collapse:collapse}
+th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:#64748b;padding:8px 12px;border-bottom:1px solid #1e293b}
+td{padding:10px 12px;border-bottom:1px solid rgba(30,41,59,0.5);font-size:13px;color:#c7d2fe}
+tr:hover{background:rgba(99,102,241,0.05)}
+.add-form{display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap}
+.add-form input{padding:8px 14px;background:#1a1a2e;border:1px solid #2d2d44;border-radius:8px;color:#fff;font-size:13px;outline:none}
+.add-form input:focus{border-color:#6366f1}
+.add-btn{padding:8px 20px;background:#22c55e;border:none;border-radius:8px;color:#fff;font-size:13px;font-weight:600;cursor:pointer}
+.add-btn:hover{background:#16a34a}
+.del-btn{padding:4px 12px;background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.3);color:#ef4444;border-radius:6px;font-size:12px;cursor:pointer}
+.del-btn:hover{background:rgba(239,68,68,0.3)}
+.msg{display:inline-block;margin-left:12px;color:#22c55e;font-size:13px;opacity:0;transition:opacity .3s}
+.msg.show{opacity:1}
+.stat-row{display:flex;gap:16px;margin-bottom:20px;flex-wrap:wrap}
+.stat-c{background:#0d0d1a;border:1px solid #1e293b;border-radius:10px;padding:16px 20px;flex:1;min-width:140px}
+.stat-c .sl{font-size:11px;text-transform:uppercase;color:#64748b;margin-bottom:2px}
+.stat-c .sv{font-size:24px;font-weight:700}
+</style></head><body>
+<div class="top"><h1>Admin Panel</h1><a href="/unknown_admin/logout">Sign Out</a></div>
+<div class="wrap">
+<div class="stat-row">
+<div class="stat-c"><div class="sl">Total Accounts</div><div class="sv" style="color:#6366f1">''' + str(len(accs)) + '''</div></div>
+<div class="stat-c"><div class="sl">Total Valid</div><div class="sv" style="color:#22c55e" id="gs-valid">0</div></div>
+<div class="stat-c"><div class="sl">Total Invalid</div><div class="sv" style="color:#ef4444" id="gs-invalid">0</div></div>
+<div class="stat-c"><div class="sl">Total Nitro</div><div class="sv" style="color:#818cf8" id="gs-nitro">0</div></div>
+</div>
+
+<div class="section">
+<h3>Manage Accounts</h3>
+<div class="add-form">
+<input id="new-user" placeholder="Username"><input id="new-pass" placeholder="Password" type="password"><input id="new-ident" placeholder="Identifier #">
+<button class="add-btn" onclick="addAccount()">+ Add Account</button><span class="msg" id="add-msg">Added!</span>
+</div>
+<table><thead><tr><th>Username</th><th>ID</th><th>Valid</th><th>Invalid</th><th>Nitro</th><th>Billing</th><th>Last IP</th><th></th></tr></thead>
+<tbody id="acc-tbody">''' + user_rows + '''</tbody></table>
+</div>
+
+<div class="section">
+<h3>Login History</h3>
+<table><thead><tr><th>Username</th><th>ID</th><th>IP</th><th>Time</th></tr></thead>
+<tbody>''' + log_rows + '''</tbody></table>
+</div>
+</div>
+
+<script>
+// Compute global totals from table
+(function(){
+    var rows=document.querySelectorAll('#acc-tbody tr');
+    var tv=0,ti=0,tn=0;
+    rows.forEach(function(r){
+        var cells=r.querySelectorAll('td');
+        if(cells.length>=6){
+            tv+=parseInt(cells[2].textContent)||0;
+            ti+=parseInt(cells[3].textContent)||0;
+            tn+=parseInt(cells[4].textContent)||0;
+        }
+    });
+    document.getElementById('gs-valid').textContent=tv;
+    document.getElementById('gs-invalid').textContent=ti;
+    document.getElementById('gs-nitro').textContent=tn;
+})();
+
+function addAccount(){
+    var u=document.getElementById('new-user').value.trim();
+    var p=document.getElementById('new-pass').value.trim();
+    var ident=document.getElementById('new-ident').value.trim();
+    if(!u||!p||!ident){alert('Fill all fields');return}
+    fetch('/unknown_admin/api/accounts',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({username:u,password:p,identifier:ident})
+    }).then(function(r){return r.json()}).then(function(j){
+        if(j.ok){ location.reload(); }
+        else { alert(j.error||'Failed'); }
+    });
+}
+function delAccount(u){
+    if(!confirm('Delete account '+u+'?')) return;
+    fetch('/unknown_admin/api/accounts',{method:'DELETE',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({username:u})
+    }).then(function(r){return r.json()}).then(function(j){
+        if(j.ok){ location.reload(); }
+        else { alert(j.error||'Failed'); }
+    });
+}
+</script>
+</body></html>'''
+    return make_response(page)
+
+@app.route('/unknown_admin/api/accounts', methods=['POST', 'DELETE'])
+@_admin_required
+def admin_api_accounts():
+    if request.method == 'POST':
         data = request.get_json(force=True)
         username = str(data.get('username', '')).strip()
         password = str(data.get('password', '')).strip()
         identifier = str(data.get('identifier', '')).strip()
         if not username or not password or not identifier:
-            return jsonify({'error': 'username, password and identifier required'}), 400
+            return jsonify({'error': 'All fields required'}), 400
         accs = _load_accounts()
         for a in accs:
             if a['username'] == username:
-                return jsonify({'error': 'username already exists'}), 409
+                return jsonify({'error': 'Username already exists'}), 409
         accs.append({'username': username, 'password': password, 'identifier': identifier})
         _save_accounts(accs)
-        return jsonify({'ok': True, 'message': f'Account {username} created'})
+        return jsonify({'ok': True})
     elif request.method == 'DELETE':
         data = request.get_json(force=True)
         username = str(data.get('username', '')).strip()
         if not username:
-            return jsonify({'error': 'username required'}), 400
+            return jsonify({'error': 'Username required'}), 400
         accs = _load_accounts()
         before = len(accs)
         accs = [a for a in accs if a['username'] != username]
         if len(accs) == before:
-            return jsonify({'error': 'username not found'}), 404
+            return jsonify({'error': 'Not found'}), 404
         _save_accounts(accs)
-        return jsonify({'ok': True, 'message': f'Account {username} deleted'})
+        return jsonify({'ok': True})
+
+@app.route('/unknown_admin/logout')
+def admin_logout():
+    session.pop('_admin', None)
+    return redirect('/unknown_admin')
 
 
 @app.route('/login', methods=['GET', 'POST'])
@@ -2362,6 +2565,7 @@ def login():
                 session.permanent = True
                 session['username'] = username
                 session['identifier'] = str(user['identifier'])
+                _record_login_ip(str(user['identifier']), username, ip)
                 return redirect(f'/{user["identifier"]}')
         error = '<div class="error">Invalid username or password</div>'
     page = _LOGIN_PAGE.replace('{{ERROR}}', error)
