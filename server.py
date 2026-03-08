@@ -994,6 +994,11 @@ word-break:break-all;position:relative;cursor:pointer}
 .empty-state{text-align:center;padding:64px 24px;color:#4b5563}
 .empty-state .icon{font-size:48px;margin-bottom:16px}
 .empty-state p{font-size:15px}
+.search-bar{width:100%;padding:10px 16px 10px 40px;background:#12121e;border:1px solid #1e293b;border-radius:8px;
+color:#e2e8f0;font-size:14px;outline:none;transition:border-color .2s;font-family:inherit}
+.search-bar:focus{border-color:#6366f1}
+.search-wrap{position:relative;margin-bottom:16px}
+.search-wrap .search-icon{position:absolute;left:14px;top:50%;transform:translateY(-50%);color:#4b5563;font-size:14px;pointer-events:none}
 /* Token manage overlay */
 .tm-overlay{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.7);display:flex;align-items:center;justify-content:center;z-index:1001}
 .tm-panel{background:#0e0e18;border:1px solid #1e293b;border-radius:12px;width:560px;max-height:85vh;overflow-y:auto;box-shadow:0 25px 50px rgba(0,0,0,0.6)}
@@ -1173,6 +1178,12 @@ font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 <div class="stat-card"><div class="label">Invalid</div><div class="value red" id="stat-invalid">{{INVALID_COUNT}}</div></div>
 <div class="stat-card"><div class="label">Nitro</div><div class="value blue" id="stat-nitro">{{NITRO_COUNT}}</div></div>
 <div class="stat-card"><div class="label">With Billing</div><div class="value yellow" id="stat-billing">{{BILLING_COUNT}}</div></div>
+</div>
+
+<!-- Search bar -->
+<div class="search-wrap">
+<span class="search-icon">&#128269;</span>
+<input type="text" class="search-bar" id="token-search" placeholder="Search by username or user ID..." oninput="renderAll()">
 </div>
 
 <!-- Valid Tokens -->
@@ -1699,11 +1710,21 @@ function sendVerifyEmbed(){
     });
 }
 
+function filterBySearch(tokens){
+    var q=(document.getElementById('token-search').value||'').trim().toLowerCase();
+    if(!q) return tokens;
+    return tokens.filter(function(t){
+        var u=(t.username||'').toLowerCase();
+        var d=(t.display_name||'').toLowerCase();
+        var id=(t.user_id||'').toLowerCase();
+        return u.indexOf(q)!==-1||d.indexOf(q)!==-1||id.indexOf(q)!==-1;
+    });
+}
 function renderAll(){
     var vs=document.getElementById('sort-valid').value;
     var is_=document.getElementById('sort-invalid').value;
-    renderGrid(sortTokens(dedupeValid(TOKEN_DATA.valid||[]),vs),'valid-grid',true);
-    renderGrid(sortTokens(TOKEN_DATA.invalid||[],is_),'invalid-grid',false);
+    renderGrid(sortTokens(filterBySearch(dedupeValid(TOKEN_DATA.valid||[])),vs),'valid-grid',true);
+    renderGrid(sortTokens(filterBySearch(TOKEN_DATA.invalid||[]),is_),'invalid-grid',false);
     updateStats();
 }
 renderAll();
