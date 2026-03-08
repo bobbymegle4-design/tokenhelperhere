@@ -1712,9 +1712,9 @@ function renderGrid(tokens, containerId, showToken){
     for(var i=start;i<end;i++) html += renderTokenCard(tokens[i], showToken);
     if(totalPages > 1){
         html += '<div style="grid-column:1/-1;display:flex;align-items:center;justify-content:center;gap:12px;padding:12px 0">';
-        html += '<button class="action-btn blue" style="padding:6px 14px;font-size:13px" onclick="gridPrev(\''+containerId+'\')" '+(page===0?'disabled':'')+'>\u2190 Prev</button>';
+        html += '<button class="action-btn blue" style="padding:6px 14px;font-size:13px" onclick="gridPrev(\\''+containerId+'\\')" '+(page===0?'disabled':'')+'>\u2190 Prev</button>';
         html += '<span style="color:#94a3b8;font-size:13px">Page '+(page+1)+' / '+totalPages+' ('+tokens.length+' tokens)</span>';
-        html += '<button class="action-btn blue" style="padding:6px 14px;font-size:13px" onclick="gridNext(\''+containerId+'\','+totalPages+')" '+(page>=totalPages-1?'disabled':'')+'>Next \u2192</button>';
+        html += '<button class="action-btn blue" style="padding:6px 14px;font-size:13px" onclick="gridNext(\\''+containerId+'\\','+totalPages+')" '+(page>=totalPages-1?'disabled':'')+'>Next \u2192</button>';
         html += '</div>';
     }
     el.innerHTML = html;
