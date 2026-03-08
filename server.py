@@ -2232,8 +2232,40 @@ def manager_action(identifier):
                     _finish_action(identifier, 'join_voice', gen)
                     return
 
+            # Filter to tokens that are actually in the guild
+            _log_action(identifier, 'join_voice', f'Checking guild membership for {len(valid)} tokens...', 'accent')
+            guild_members = []
+            for t in valid:
+                if stop.is_set():
+                    break
+                tok = t.get('token', '')
+                if not tok:
+                    continue
+                uname = t.get('display_name') or t.get('username') or tok[:12]
+                try:
+                    r = _discord_get(tok, f'/users/@me/guilds')
+                    if r.status_code == 200:
+                        gids = [g.get('id') for g in r.json()]
+                        if str(guild_id) in gids:
+                            guild_members.append(t)
+                        else:
+                            _log_action(identifier, 'join_voice', f'  {uname} — not in guild, skipping', 'dim')
+                    elif r.status_code in (401, 403):
+                        _log_action(identifier, 'join_voice', f'  {uname} — {r.status_code}, skipping', 'dim')
+                    else:
+                        _log_action(identifier, 'join_voice', f'  {uname} — {r.status_code}, skipping', 'dim')
+                except Exception:
+                    _log_action(identifier, 'join_voice', f'  {uname} — error, skipping', 'dim')
+
+            if not guild_members:
+                _log_action(identifier, 'join_voice', 'No tokens are members of this guild', 'red')
+                _finish_action(identifier, 'join_voice', gen)
+                return
+
+            _log_action(identifier, 'join_voice', f'{len(guild_members)} tokens in guild (skipped {len(valid) - len(guild_members)})', 'cyan')
+
             assignments = []
-            for i, t in enumerate(valid):
+            for i, t in enumerate(guild_members):
                 ch = target_channels[i % len(target_channels)]
                 assignments.append((t, ch))
 
@@ -2242,7 +2274,7 @@ def manager_action(identifier):
                     count = sum(1 for _, c in assignments if c == ch_id_t)
                     _log_action(identifier, 'join_voice', f'  {ch_id_t}: {count} tokens', 'dim')
 
-            _log_action(identifier, 'join_voice', f'═══ Connecting {len(valid)} tokens ═══', 'accent')
+            _log_action(identifier, 'join_voice', f'═══ Connecting {len(guild_members)} tokens ═══', 'accent')
 
             def _connect_one(t, idx, vc_id):
                 """Connect one token — mirrors data_hub.py _connect_one_to exactly."""
