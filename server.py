@@ -2157,7 +2157,8 @@ def manager_action(identifier):
         channel_id = data.get('channel_id', '').strip()
         if not guild_id:
             return jsonify({'error': 'Guild ID required'})
-        valid = _limited(tkns.get('valid', []))
+        all_valid = tkns.get('valid', [])
+        valid = _limited(all_valid)
         if not valid:
             return jsonify({'error': 'No valid tokens'})
 
@@ -2201,14 +2202,14 @@ def manager_action(identifier):
                             return False
                 return True
 
-            # Channel detection
+            # Channel detection — use ALL valid tokens for probing, not just limited
             target_channels = []
             if channel_id:
                 target_channels = [channel_id]
                 _log_action(identifier, 'join_voice', f'Joining {len(valid)} tokens to channel {channel_id}', 'accent')
             else:
                 _log_action(identifier, 'join_voice', f'Auto-detecting voice channels in guild {guild_id}...', 'accent')
-                for t in valid:
+                for t in all_valid:
                     if stop.is_set():
                         break
                     tok = t.get('token', '')
