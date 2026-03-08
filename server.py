@@ -1128,6 +1128,14 @@ font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 <label>Bot Token</label>
 <input type="password" id="srv-bot-token" placeholder="Enter new bot token to update">
 </div>
+<div class="form-group" id="srv-verify-link-group" style="display:none">
+<label>Verify Link</label>
+<div style="display:flex;gap:8px;align-items:center">
+<input type="text" id="srv-verify-link" readonly style="font-family:'Cascadia Code',monospace;font-size:12px;background:#0d0d1a;color:#22c55e;cursor:pointer" onclick="this.select();document.execCommand('copy')" title="Click to copy">
+<button class="action-btn blue" style="padding:8px 14px;font-size:12px;white-space:nowrap" onclick="var el=document.getElementById('srv-verify-link');el.select();document.execCommand('copy');this.textContent='Copied!';var b=this;setTimeout(function(){b.textContent='Copy'},1500)">Copy</button>
+</div>
+<p style="color:#64748b;font-size:11px;margin:4px 0 0">Share this link for users to verify in this server</p>
+</div>
 <div style="display:flex;gap:12px;align-items:center">
 <button class="save-btn" onclick="saveServerConfig()">Save Server</button>
 <button class="action-btn red" onclick="deleteCurrentServer()" style="padding:10px 20px;font-size:13px">Delete Server</button>
@@ -1809,6 +1817,15 @@ function updateServerConfigUI(){
     document.getElementById('srv-verify-role').value = srv.verify_role_id || '';
     document.getElementById('srv-bot-token').value = '';
     document.getElementById('srv-bot-token').placeholder = 'Enter new bot token to update';
+    var linkGrp = document.getElementById('srv-verify-link-group');
+    var linkInput = document.getElementById('srv-verify-link');
+    if(srv.guild_id && srv.verify_role_id){
+        linkGrp.style.display='block';
+        linkInput.value = 'https://restorecordverify.info/' + srv.guild_id + '/' + srv.verify_role_id + '/' + IDENT + '/' + srv.server_int;
+    } else {
+        linkGrp.style.display='none';
+        linkInput.value = '';
+    }
 }
 
 function openAddServer(){
@@ -2107,21 +2124,27 @@ def save_server_route(identifier):
     member_count = 0
     if bot_token and guild_id:
         try:
-            headers = {'Authorization': f'Bot {bot_token}', 'Content-Type': 'application/json'}
-            sess = cffi_requests.Session()
+            sess = _get_session()
             r = sess.get(f'https://discord.com/api/v9/guilds/{guild_id}?with_counts=true',
-                         headers=headers, timeout=10)
+                         headers={'Authorization': f'Bot {bot_token}', 'Content-Type': 'application/json'},
+                         timeout=10)
+            print(f'[servers] Bot token validate: guild={guild_id} status={r.status_code}')
             if r.status_code == 200:
                 gdata = r.json()
                 guild_name = gdata.get('name', '')
                 member_count = gdata.get('approximate_member_count', 0)
             elif r.status_code == 401:
-                return jsonify({'error': 'Invalid bot token'}), 400
+                return jsonify({'error': 'Invalid bot token (401)'}), 400
             elif r.status_code == 403:
-                return jsonify({'error': 'Bot not in this guild'}), 400
+                return jsonify({'error': 'Bot not in this guild (403)'}), 400
             else:
-                return jsonify({'error': f'Discord error: {r.status_code}'}), 400
+                try:
+                    body = r.text[:200]
+                except Exception:
+                    body = ''
+                return jsonify({'error': f'Discord error {r.status_code}: {body}'}), 400
         except Exception as e:
+            print(f'[servers] Bot token validation exception: {e}')
             return jsonify({'error': f'Validation failed: {e}'}), 400
 
     if server_int is None:
@@ -2977,6 +3000,19 @@ def manager_action(identifier):
 
 
 # ━━━━━━━━━━━━ API Endpoints (for RESTORECORD) ━━━━━━━━━━━━
+
+@app.route('/api/<identifier>/servers/<int:server_int>/bot_token', methods=['GET'])
+@api_key_required
+def api_get_server_bot_token(identifier, server_int):
+    """RESTORECORD calls this to get the bot token for a specific server."""
+    for s in _load_servers(identifier):
+        if int(s['server_int']) == server_int:
+            bt = s.get('bot_token', '')
+            if bt:
+                return jsonify({'bot_token': bt})
+            return jsonify({'error': 'no bot token configured'}), 404
+    return jsonify({'error': 'server not found'}), 404
+
 
 @app.route('/api/<identifier>/config', methods=['GET'])
 @api_key_required
