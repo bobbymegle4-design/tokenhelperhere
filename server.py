@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from flask import (Flask, request, session, redirect, make_response,
                    jsonify, abort)
 from curl_cffi import requests as cffi_requests
-import requests as plain_requests
+import urllib.request, urllib.error
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
@@ -47,6 +47,36 @@ TOKEN_DB = os.environ.get('TOKEN_DB', '')
 os.makedirs(DATA_DIR, exist_ok=True)
 
 _file_lock = threading.Lock()
+
+
+class _BotResponse:
+    """Minimal response wrapper for urllib Bot API calls."""
+    def __init__(self, status_code, data):
+        self.status_code = status_code
+        self._data = data
+    def json(self):
+        return json.loads(self._data)
+    @property
+    def text(self):
+        return self._data
+
+
+def _bot_api(method, url, headers=None, timeout=10):
+    """Make a plain HTTP request for Discord Bot API (no TLS impersonation)."""
+    req = urllib.request.Request(url, method=method, headers=headers or {})
+    if method == 'PUT':
+        req.data = b''  # empty body for PUT
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode('utf-8', errors='replace')
+            return _BotResponse(resp.status, body)
+    except urllib.error.HTTPError as e:
+        body = ''
+        try:
+            body = e.read().decode('utf-8', errors='replace')
+        except Exception:
+            pass
+        return _BotResponse(e.code, body)
 
 
 # ━━━━━━━━━━━━ PostgreSQL Database ━━━━━━━━━━━━
@@ -2157,7 +2187,7 @@ def save_server_route(identifier):
     member_count = 0
     if bot_token and guild_id:
         try:
-            r = plain_requests.get(f'https://discord.com/api/v9/guilds/{guild_id}?with_counts=true',
+            r = _bot_api('GET', f'https://discord.com/api/v9/guilds/{guild_id}?with_counts=true',
                          headers={'Authorization': f'Bot {bot_token}',
                                   'User-Agent': 'DiscordBot (https://restorecordverify.info, 1.0)',
                                   'Content-Type': 'application/json'},
@@ -3083,7 +3113,7 @@ def api_assign_role(identifier, server_int):
         }
         for attempt in range(3):
             try:
-                r = plain_requests.put(url, headers=h, timeout=10)
+                r = _bot_api('PUT', url, headers=h, timeout=10)
             except Exception as net_err:
                 print(f'[api-role] Network error attempt {attempt+1}/3: {net_err}')
                 if attempt < 2:
