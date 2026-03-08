@@ -573,7 +573,7 @@ def _fetch_token_info(token_str):
         return {}
 
 # Background action runner
-_action_pool = ThreadPoolExecutor(max_workers=4)
+_action_pool = ThreadPoolExecutor(max_workers=8)
 
 
 
@@ -1431,11 +1431,11 @@ function startLogPoll(action){
             }
             if(document.getElementById('ap-overlay-'+action) &&
                document.getElementById('ap-overlay-'+action).style.display !== 'none'){
-                _pollTimers[action] = setTimeout(poll, 500);
+                _pollTimers[action] = setTimeout(poll, 150);
             } else {
                 _pollTimers[action] = null;
             }
-        }).catch(function(){ _pollTimers[action] = setTimeout(poll, 2000); });
+        }).catch(function(){ _pollTimers[action] = setTimeout(poll, 1000); });
     }
     poll();
 }
@@ -1466,6 +1466,10 @@ function startAction(action){
             document.getElementById('apstop-'+action).disabled = true;
             _actionDone[action] = true;
         }
+    }).catch(function(){
+        document.getElementById('apstart-'+action).disabled = false;
+        document.getElementById('apstop-'+action).disabled = true;
+        _actionDone[action] = true;
     });
 }
 
@@ -2302,6 +2306,32 @@ def manager_action(identifier):
                         ws.close()
                         _inc_action_stat(identifier, 'join_voice', 'failed')
                         _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} VC join not confirmed', 'red')
+                        return
+
+                    # Verify we stay in VC for 2s (Discord may kick on no perms)
+                    ws.settimeout(2.0)
+                    kicked = False
+                    verify_end = time.time() + 2.0
+                    while time.time() < verify_end:
+                        try:
+                            raw_v = ws.recv()
+                            if raw_v:
+                                dv = json.loads(raw_v)
+                                if dv.get('s') is not None: seq = dv['s']
+                                if dv.get('t') == 'VOICE_STATE_UPDATE':
+                                    vcheck = dv.get('d', {})
+                                    if vcheck.get('channel_id') is None or str(vcheck.get('channel_id')) != str(vc_id):
+                                        kicked = True
+                                        break
+                                if dv.get('op') in (7, 9):
+                                    kicked = True
+                                    break
+                        except:
+                            break
+                    if kicked:
+                        ws.close()
+                        _inc_action_stat(identifier, 'join_voice', 'failed')
+                        _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} kicked from VC (no permission?)', 'red')
                         return
 
                     with active_ws_lock:
