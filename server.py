@@ -1429,11 +1429,7 @@ function renderTokenCard(t, showToken){
             details += '<div class="lbl">'+esc(lbl)+'</div><div class="val">'+esc(val)+'</div>';
     }
     var tokenDisplay = showToken ? esc(t.token||'?') : '\\u2022\\u2022\\u2022\\u2022\\u2022\\u2022\\u2022\\u2022';
-    var tkHash = '';
-    try{ var enc=new TextEncoder().encode(t.token||''); crypto.subtle.digest('SHA-256',enc).then(function(buf){
-        var arr=Array.from(new Uint8Array(buf)); tkHash=arr.map(function(b){return b.toString(16).padStart(2,'0')}).join('').slice(0,16);
-    }); }catch(e){}
-    var rmBtn = '<button class="remove-btn" title="Remove token" onclick="removeToken(this,\''+esc(t.token||'').replace(/'/g,"\\'")+'\')">&times;</button>';
+    var rmBtn = '<button class="remove-btn" title="Remove token" data-rm-token="'+esc(t.token||'')+'">&times;</button>';
     return '<div class="token-card">'+rmBtn+
         '<div class="user-row"><div class="avatar">'+av+'</div>'+
         '<div><div class="uname">'+esc(uname)+'</div><div class="uid">'+esc(uid)+'</div></div></div>'+
@@ -1469,8 +1465,9 @@ function sortTokens(tokens, sortBy){
     return arr;
 }
 
-function removeToken(btn, token){
-    if(!confirm('Remove this token?')) return;
+function removeToken(btn){
+    var token = btn.getAttribute('data-rm-token');
+    if(!token || !confirm('Remove this token?')) return;
     var card = btn.closest('.token-card');
     card.style.opacity='0.4'; card.style.pointerEvents='none';
     fetch('/'+IDENT+'/delete_token',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -1502,6 +1499,9 @@ function renderGrid(tokens, containerId, showToken){
             s.style.borderColor='#22c55e';
             setTimeout(function(){s.style.borderColor=orig},800);
         });
+    });
+    el.querySelectorAll('.remove-btn').forEach(function(b){
+        b.addEventListener('click',function(){ removeToken(b); });
     });
 }
 
@@ -1538,9 +1538,9 @@ function updateEmbedPreview(){
     var color = document.getElementById('embed-color').value || '#5865F2';
     var srv = getSelectedServer();
     var sname = (srv && srv.guild_name) ? srv.guild_name : 'Server';
-    desc = desc.replace(/\{server_name\}/g, sname);
+    desc = desc.replace(/\\{server_name\\}/g, sname);
     document.getElementById('embed-preview-title').textContent = title;
-    document.getElementById('embed-preview-desc').innerHTML = desc.replace(/\n/g,'<br>');
+    document.getElementById('embed-preview-desc').innerHTML = desc.replace(/\\n/g,'<br>');
     document.getElementById('embed-preview').style.borderLeftColor = color;
 }
 setInterval(updateEmbedPreview, 500);
