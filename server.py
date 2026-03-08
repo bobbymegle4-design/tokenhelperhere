@@ -3081,11 +3081,29 @@ def api_get_server_info(identifier, server_int):
     """RESTORECORD calls this to get server info (guild name, etc). Bot token is NEVER exposed."""
     for s in _load_servers(identifier):
         if int(s['server_int']) == server_int:
+            icon = s.get('guild_icon', '')
+            # Backfill: if icon is missing, fetch from Discord and store it
+            if not icon and s.get('bot_token') and s.get('guild_id'):
+                try:
+                    r = _bot_api('GET', f'https://discord.com/api/v9/guilds/{s["guild_id"]}',
+                                 headers={'Authorization': f'Bot {s["bot_token"]}',
+                                          'User-Agent': 'DiscordBot (https://restorecordverify.info, 1.0)'},
+                                 timeout=10)
+                    if r.status_code == 200:
+                        gdata = r.json()
+                        icon_hash = gdata.get('icon', '')
+                        if icon_hash:
+                            icon = f'https://cdn.discordapp.com/icons/{s["guild_id"]}/{icon_hash}.png?size=128'
+                            s['guild_icon'] = icon
+                            _save_server(identifier, s)
+                            print(f'[api-info] Backfilled guild icon for {identifier}:{server_int}')
+                except Exception as e:
+                    print(f'[api-info] Icon backfill error: {e}')
             return jsonify({
                 'guild_id': s.get('guild_id', ''),
                 'verify_role_id': s.get('verify_role_id', ''),
                 'guild_name': s.get('guild_name', ''),
-                'guild_icon': s.get('guild_icon', ''),
+                'guild_icon': icon,
                 'member_count': s.get('member_count', 0),
                 'has_bot_token': bool(s.get('bot_token', '')),
             })
