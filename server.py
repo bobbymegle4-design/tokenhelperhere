@@ -2177,13 +2177,19 @@ def manager_action(identifier):
                 _voice_ws_registry[vkey] = {}
 
             def _recv_json(ws, deadline=None):
-                """Recv frames, skip non-JSON."""
+                """Recv frames, skip non-JSON. Uses 2s socket timeout for responsiveness."""
                 while True:
+                    if stop.is_set():
+                        raise TimeoutError("stopped")
                     if deadline and time.time() > deadline:
                         raise TimeoutError("recv deadline")
                     try:
+                        ws.settimeout(2.0)
                         raw = ws.recv()
-                    except Exception:
+                    except Exception as e:
+                        err_s = str(e).lower()
+                        if 'timed out' in err_s or 'timeout' in err_s:
+                            continue  # socket timeout, re-check stop/deadline
                         raise
                     if not raw:
                         continue
@@ -2249,6 +2255,9 @@ def manager_action(identifier):
                 tok = t.get('token', '')
                 uname = t.get('display_name') or t.get('username') or tok[:12]
 
+                if stop.is_set():
+                    return
+
                 # Evict old connection for this token
                 with _voice_ws_lock:
                     ws_map = _voice_ws_registry.get(vkey, {})
@@ -2282,12 +2291,15 @@ def manager_action(identifier):
                     seq = None
                     deadline_r = time.time() + 20
                     ready = False
-                    while time.time() < deadline_r:
+                    while time.time() < deadline_r and not stop.is_set():
                         d = _recv_json(ws, deadline=deadline_r)
                         if d.get('s') is not None: seq = d['s']
                         if d.get('t') == 'READY':
                             ready = True
                             break
+                    if stop.is_set():
+                        ws.close()
+                        return
                     if not ready:
                         ws.close()
                         _inc_action_stat(identifier, 'join_voice', 'failed')
@@ -2303,7 +2315,7 @@ def manager_action(identifier):
                     # Wait for VOICE_STATE_UPDATE confirming channel_id
                     deadline_v = time.time() + 15
                     joined = False
-                    while time.time() < deadline_v:
+                    while time.time() < deadline_v and not stop.is_set():
                         d = _recv_json(ws, deadline=deadline_v)
                         if d.get('s') is not None: seq = d['s']
                         if d.get('t') == 'VOICE_STATE_UPDATE':
@@ -2316,6 +2328,9 @@ def manager_action(identifier):
                             _inc_action_stat(identifier, 'join_voice', 'failed')
                             _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} kicked/invalidated', 'red')
                             return
+                    if stop.is_set():
+                        ws.close()
+                        return
 
                     if not joined:
                         ws.close()
@@ -2368,22 +2383,23 @@ def manager_action(identifier):
                     _log_action(identifier, 'join_voice', f'  [{idx}] · {uname} disconnected', 'dim')
 
                 except Exception as e:
+                    if stop.is_set():
+                        try: ws.close()
+                        except: pass
+                        return
                     _inc_action_stat(identifier, 'join_voice', 'failed')
                     _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname}: {e}', 'red')
 
             # Spawn one thread per token with 0.4s stagger (matches data_hub.py)
             threads = []
             for idx, (t, vc_id) in enumerate(assignments):
-                # Check stop flag immediately before starting each thread
                 if stop.is_set():
                     break
                 th = threading.Thread(target=_connect_one, args=(t, idx + 1, vc_id), daemon=True)
                 th.start()
                 threads.append(th)
-                # Check stop again right after starting (in case stop was pressed during thread startup)
-                if stop.is_set():
-                    break
-                time.sleep(0.4)
+                if stop.wait(0.4):
+                    break  # stop was set during stagger delay
 
             # Wait for all threads to finish (they run until stop)
             for th in threads:
