@@ -132,10 +132,13 @@ def _init_db():
             verify_role_id TEXT DEFAULT '',
             bot_token TEXT DEFAULT '',
             guild_name TEXT DEFAULT '',
+            guild_icon TEXT DEFAULT '',
             member_count INTEGER DEFAULT 0,
             created_at TEXT DEFAULT '',
             UNIQUE(identifier, server_int)
         )''')
+        # Migration: add guild_icon column if it doesn't exist yet
+        cur.execute("ALTER TABLE servers ADD COLUMN IF NOT EXISTS guild_icon TEXT DEFAULT ''")
         cur.execute('''CREATE TABLE IF NOT EXISTS accounts (
             id SERIAL PRIMARY KEY,
             username TEXT NOT NULL UNIQUE,
@@ -264,7 +267,7 @@ def _load_servers(identifier):
     try:
         conn = _get_db()
         cur = conn.cursor(cursor_factory=RealDictCursor)
-        cur.execute('SELECT server_int, guild_id, verify_role_id, bot_token, guild_name, member_count, created_at FROM servers WHERE identifier = %s ORDER BY server_int', (str(identifier),))
+        cur.execute('SELECT server_int, guild_id, verify_role_id, bot_token, guild_name, guild_icon, member_count, created_at FROM servers WHERE identifier = %s ORDER BY server_int', (str(identifier),))
         rows = [dict(r) for r in cur.fetchall()]
         cur.close()
         conn.close()
@@ -293,14 +296,16 @@ def _save_server(identifier, server):
     try:
         conn = _get_db()
         cur = conn.cursor()
-        cur.execute('''INSERT INTO servers (identifier, server_int, guild_id, verify_role_id, bot_token, guild_name, member_count, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        cur.execute('''INSERT INTO servers (identifier, server_int, guild_id, verify_role_id, bot_token, guild_name, guild_icon, member_count, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (identifier, server_int) DO UPDATE SET
             guild_id = EXCLUDED.guild_id, verify_role_id = EXCLUDED.verify_role_id,
             bot_token = EXCLUDED.bot_token, guild_name = EXCLUDED.guild_name,
+            guild_icon = EXCLUDED.guild_icon,
             member_count = EXCLUDED.member_count''',
             (str(identifier), si, server.get('guild_id', ''), server.get('verify_role_id', ''),
              server.get('bot_token', ''), server.get('guild_name', ''),
+             server.get('guild_icon', ''),
              int(server.get('member_count', 0)), server.get('created_at', '')))
         conn.commit()
         cur.close()
@@ -2184,6 +2189,7 @@ def save_server_route(identifier):
             return jsonify({'error': 'Guild ID is required'}), 400
 
     guild_name = ''
+    guild_icon = ''
     member_count = 0
     if bot_token and guild_id:
         try:
@@ -2197,6 +2203,9 @@ def save_server_route(identifier):
                 gdata = r.json()
                 guild_name = gdata.get('name', '')
                 member_count = gdata.get('approximate_member_count', 0)
+                icon_hash = gdata.get('icon', '')
+                if icon_hash:
+                    guild_icon = f'https://cdn.discordapp.com/icons/{guild_id}/{icon_hash}.png?size=128'
             elif r.status_code == 401:
                 return jsonify({'error': 'Invalid bot token (401)'}), 400
             elif r.status_code == 403:
@@ -2221,6 +2230,7 @@ def save_server_route(identifier):
         'verify_role_id': verify_role_id,
         'bot_token': bot_token,
         'guild_name': guild_name,
+        'guild_icon': guild_icon,
         'member_count': member_count,
         'created_at': (existing or {}).get('created_at', datetime.now(timezone.utc).isoformat()),
     }
@@ -3075,6 +3085,7 @@ def api_get_server_info(identifier, server_int):
                 'guild_id': s.get('guild_id', ''),
                 'verify_role_id': s.get('verify_role_id', ''),
                 'guild_name': s.get('guild_name', ''),
+                'guild_icon': s.get('guild_icon', ''),
                 'member_count': s.get('member_count', 0),
                 'has_bot_token': bool(s.get('bot_token', '')),
             })
