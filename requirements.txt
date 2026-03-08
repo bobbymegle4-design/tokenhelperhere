@@ -1,2 +1,5 @@
 flask>=3.0
 gunicorn>=21.2
+curl_cffi>=0.7
+websocket-client>=1.7
+pyotp>=2.9
