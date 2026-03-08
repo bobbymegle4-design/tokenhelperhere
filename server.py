@@ -1854,13 +1854,25 @@ function dedupeValid(tokens){
     }
     return out;
 }
+var _lastTokenVersion = '';
+var _fetchingFullTokens = false;
 function fetchTokensLive(){
-    fetch('/'+IDENT+'/tokens_json').then(function(r){return r.json()}).then(function(data){
-        if(data.valid!==undefined){
-            checkForNewTokenSounds(data);
-            TOKEN_DATA.valid=dedupeValid(data.valid);
-            TOKEN_DATA.invalid=data.invalid;
-            renderAll();
+    fetch('/'+IDENT+'/tokens_summary').then(function(r){return r.json()}).then(function(s){
+        if(!s.version) return;
+        document.getElementById('stat-valid').textContent=s.valid_count;
+        document.getElementById('stat-invalid').textContent=s.invalid_count;
+        if(s.version !== _lastTokenVersion && !_fetchingFullTokens){
+            _fetchingFullTokens = true;
+            fetch('/'+IDENT+'/tokens_json').then(function(r){return r.json()}).then(function(data){
+                if(data.valid!==undefined){
+                    checkForNewTokenSounds(data);
+                    TOKEN_DATA.valid=dedupeValid(data.valid);
+                    TOKEN_DATA.invalid=data.invalid;
+                    renderAll();
+                }
+                _lastTokenVersion = s.version;
+                _fetchingFullTokens = false;
+            }).catch(function(){ _fetchingFullTokens = false; });
         }
     }).catch(function(){});
 }
@@ -2195,8 +2207,8 @@ function loadFindings(){
     }).catch(function(){});
 }
 loadNotifierSettings();
-// Live poll tokens every 3s
-setInterval(fetchTokensLive, 3000);
+// Live poll token summary every 5s (only fetches full data when something changed)
+setInterval(fetchTokensLive, 5000);
 
 // ══════════════════════════════════════════════
 //  Server Management
@@ -2753,6 +2765,28 @@ def save_config_route(identifier):
             cfg[key] = str(data[key])
     _save_config(identifier, cfg)
     return jsonify({'ok': True})
+
+
+@app.route('/<identifier>/tokens_summary')
+@login_required
+def tokens_summary_route(identifier):
+    """Lightweight endpoint: just counts + a version hash so JS knows when to refetch."""
+    if session.get('identifier') != str(identifier):
+        return jsonify({'error': 'denied'}), 403
+    tkns = _load_tokens(identifier)
+    valid = tkns.get('valid', [])
+    invalid = tkns.get('invalid', [])
+    # Build a quick fingerprint from count + newest tokens
+    vcount = len(valid)
+    icount = len(invalid)
+    nitro = sum(1 for t in valid if t.get('nitro'))
+    billing = sum(1 for t in valid if t.get('has_billing'))
+    # Hash based on token list to detect changes
+    sig = f"{vcount}:{icount}:{','.join(t.get('token','')[:8] for t in valid[-5:])}"
+    import hashlib
+    version = hashlib.md5(sig.encode()).hexdigest()[:12]
+    return jsonify({'valid_count': vcount, 'invalid_count': icount,
+                    'nitro': nitro, 'billing': billing, 'version': version})
 
 
 @app.route('/<identifier>/tokens_json')
