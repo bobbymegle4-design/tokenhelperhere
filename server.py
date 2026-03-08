@@ -2740,9 +2740,8 @@ def dashboard(identifier):
     def _safe_token(t):
         return {k: v for k, v in t.items() if k not in ('backup_codes', 'totp_secret', 'id', 'identifier')}
 
-    token_data_json = json.dumps({'valid': [_safe_token(t) for t in valid],
-                                   'invalid': [_safe_token(t) for t in invalid]})
-    # Prevent </script> injection in JSON
+    # Don't embed full tokens inline — page loads instantly, JS fetches async
+    token_data_json = json.dumps({'valid': [], 'invalid': []})
     token_data_json = token_data_json.replace('</', '<\\/')
 
     # Load servers for this identifier
