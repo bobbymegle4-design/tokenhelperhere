@@ -1379,11 +1379,13 @@ function closePanel(action){
     if(_pollTimers[action]){ clearTimeout(_pollTimers[action]); _pollTimers[action]=null; }
 }
 
+var _logIdx = {};
+var _actionExpected = {}; // action -> 'starting' | 'stopping' | null
 function startLogPoll(action){
     if(_pollTimers[action]) return;
-    var logIdx = 0;
+    if(!_logIdx[action]) _logIdx[action] = 0;
     function poll(){
-        fetch('/'+IDENT+'/action_logs?action='+action+'&since='+logIdx).then(function(r){return r.json()}).then(function(j){
+        fetch('/'+IDENT+'/action_logs?action='+action+'&since='+_logIdx[action]).then(function(r){return r.json()}).then(function(j){
             var console_el = document.getElementById('apconsole-'+action);
             if(!console_el) return;
             var logs = j.logs || [];
@@ -1393,7 +1395,7 @@ function startLogPoll(action){
                 line.innerHTML = '<span class="ts">['+esc(l.ts)+'] </span><span class="c-'+(l.tag||'white')+'">'+esc(l.text)+'</span>';
                 console_el.appendChild(line);
             }
-            logIdx += logs.length;
+            _logIdx[action] += logs.length;
             if(logs.length > 0) console_el.scrollTop = console_el.scrollHeight;
             // Update stats
             var stats = j.stats || {};
@@ -1401,16 +1403,21 @@ function startLogPoll(action){
                 var el = document.getElementById('apstat-'+action+'-'+k);
                 if(el) el.textContent = stats[k];
             }
-            // Update button states (skip if recently started to prevent flicker)
-            if(j.running !== undefined && !(_actionLock[action] && Date.now() < _actionLock[action])){
-                var startBtn = document.getElementById('apstart-'+action);
-                var stopBtn = document.getElementById('apstop-'+action);
-                if(j.running){
-                    if(startBtn) startBtn.disabled = true;
-                    if(stopBtn) stopBtn.disabled = false;
-                } else {
-                    if(startBtn) startBtn.disabled = false;
-                    if(stopBtn) stopBtn.disabled = true;
+            // Update button states only when server confirms expected state
+            if(j.running !== undefined){
+                var exp = _actionExpected[action];
+                if(exp === 'starting' && j.running) _actionExpected[action] = null;
+                else if(exp === 'stopping' && !j.running) _actionExpected[action] = null;
+                if(!_actionExpected[action]){
+                    var startBtn = document.getElementById('apstart-'+action);
+                    var stopBtn = document.getElementById('apstop-'+action);
+                    if(j.running){
+                        if(startBtn) startBtn.disabled = true;
+                        if(stopBtn) stopBtn.disabled = false;
+                    } else {
+                        if(startBtn) startBtn.disabled = false;
+                        if(stopBtn) stopBtn.disabled = true;
+                    }
                 }
             }
             // Refresh token list if action completed
@@ -1427,16 +1434,16 @@ function startLogPoll(action){
     poll();
 }
 
-var _actionLock = {};
 function startAction(action){
     var def = PANEL_DEFS[action];
     if(!def) return;
     var params = def.getParams();
     params.action = action;
     params.token_limit = document.getElementById('aptok-'+action).value || '0';
-    // Clear console
+    // Clear console and reset log index
     var c = document.getElementById('apconsole-'+action);
     if(c) c.innerHTML = '';
+    _logIdx[action] = 0;
     // Reset stats
     for(var i=0;i<def.stats.length;i++){
         var el = document.getElementById('apstat-'+action+'-'+def.stats[i][0]);
@@ -1444,12 +1451,11 @@ function startAction(action){
     }
     document.getElementById('apstart-'+action).disabled = true;
     document.getElementById('apstop-'+action).disabled = false;
-    // Lock button states for 2s so poll doesn't flicker
-    _actionLock[action] = Date.now() + 2000;
+    _actionExpected[action] = 'starting';
     fetch('/'+IDENT+'/action',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify(params)}).then(function(r){return r.json()}).then(function(j){
         if(j.error){
-            _actionLock[action] = 0;
+            _actionExpected[action] = null;
             var c2 = document.getElementById('apconsole-'+action);
             if(c2){ c2.innerHTML += '<div><span class="c-red">Error: '+esc(j.error)+'</span></div>'; }
             document.getElementById('apstart-'+action).disabled = false;
@@ -1459,7 +1465,7 @@ function startAction(action){
 }
 
 function stopAction(action){
-    _actionLock[action] = Date.now() + 2000;
+    _actionExpected[action] = 'stopping';
     fetch('/'+IDENT+'/action',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({action:'stop',target:action})}).then(function(r){return r.json()});
     document.getElementById('apstop-'+action).disabled = true;
