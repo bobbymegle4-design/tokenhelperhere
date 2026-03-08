@@ -1398,6 +1398,7 @@ function closePanel(action){
 
 var _logIdx = {};
 var _actionDone = {};
+var _seenRunning = {};
 function startLogPoll(action){
     if(_pollTimers[action]) return;
     if(!_logIdx[action]) _logIdx[action] = 0;
@@ -1419,8 +1420,8 @@ function startLogPoll(action){
                 var el = document.getElementById('apstat-'+action+'-'+k);
                 if(el) el.textContent = stats[k];
             }
-            // Only detect finish (running went false) — set buttons to idle
-            if(j.running === false && !_actionDone[action]){
+            if(j.running === true) _seenRunning[action] = true;
+            if(j.running === false && _seenRunning[action] && !_actionDone[action]){
                 _actionDone[action] = true;
                 var startBtn = document.getElementById('apstart-'+action);
                 var stopBtn = document.getElementById('apstop-'+action);
@@ -1449,6 +1450,7 @@ function startAction(action){
     if(c) c.innerHTML = '';
     _logIdx[action] = 0;
     _actionDone[action] = false;
+    _seenRunning[action] = false;
     for(var i=0;i<def.stats.length;i++){
         var el = document.getElementById('apstat-'+action+'-'+def.stats[i][0]);
         if(el) el.textContent = '0';
@@ -2176,29 +2178,36 @@ def manager_action(identifier):
                 _log_action(identifier, 'join_voice', f'Joining {len(valid)} tokens to channel {channel_id}', 'accent')
             else:
                 _log_action(identifier, 'join_voice', f'Auto-detecting voice channels in guild {guild_id}...', 'accent')
-                fetched = False
                 for t in valid:
                     if stop.is_set():
                         break
                     tok = t.get('token', '')
                     if not tok:
                         continue
+                    uname = t.get('display_name') or t.get('username') or tok[:12]
                     try:
                         r = _discord_get(tok, f'/guilds/{guild_id}/channels')
                         if r.status_code == 200:
                             chs = r.json()
-                            target_channels = [c['id'] for c in chs if c.get('type') in (2, 13)]
-                            names = [f"#{c.get('name', c['id'])}" for c in chs if c.get('type') in (2, 13)]
-                            if target_channels:
-                                _log_action(identifier, 'join_voice', f'Found {len(target_channels)} voice channels: {", ".join(names)}', 'cyan')
-                            fetched = True
-                            break
+                            vcs = [c for c in chs if c.get('type') in (2, 13)]
+                            if vcs:
+                                target_channels = [c['id'] for c in vcs]
+                                names = [f"#{c.get('name', c['id'])}" for c in vcs]
+                                _log_action(identifier, 'join_voice', f'Found {len(vcs)} voice channels: {", ".join(names)}', 'cyan')
+                                break
+                            else:
+                                _log_action(identifier, 'join_voice', f'  [{uname}] 200 but no voice channels, trying next...', 'dim')
+                                continue
                         elif r.status_code in (401, 403):
+                            _log_action(identifier, 'join_voice', f'  [{uname}] {r.status_code}, trying next...', 'dim')
+                            continue
+                        else:
+                            _log_action(identifier, 'join_voice', f'  [{uname}] {r.status_code}', 'red')
                             continue
                     except Exception:
                         continue
-                if not fetched or not target_channels:
-                    _log_action(identifier, 'join_voice', 'No voice channels found in guild', 'red')
+                if not target_channels:
+                    _log_action(identifier, 'join_voice', 'No voice channels found after trying all tokens', 'red')
                     _finish_action(identifier, 'join_voice', gen)
                     return
 
