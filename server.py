@@ -1181,7 +1181,7 @@ font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 </div>
 
 <!-- Search bar -->
-<div class="search-wrap">
+<div class="search-wrap" id="search-wrap">
 <span class="search-icon">&#128269;</span>
 <input type="text" class="search-bar" id="token-search" placeholder="Search by username or user ID..." oninput="renderAll()">
 </div>
@@ -1431,6 +1431,8 @@ document.querySelectorAll('.tab').forEach(function(tab){
         document.querySelectorAll('.panel').forEach(function(p){p.classList.remove('active')});
         tab.classList.add('active');
         document.getElementById('panel-'+tab.dataset.tab).classList.add('active');
+        var sw=document.getElementById('search-wrap');
+        if(sw) sw.style.display=(tab.dataset.tab==='valid'||tab.dataset.tab==='invalid')?'':'none';
     });
 });
 
