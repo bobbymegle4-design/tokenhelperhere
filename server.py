@@ -1153,10 +1153,9 @@ font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 <div class="panel active" id="panel-valid">
 <div style="display:flex;justify-content:flex-end;margin-bottom:12px">
 <select class="action-select" id="sort-valid" onchange="renderAll()" style="width:auto;min-width:200px">
-<option value="default">Sort: Default</option>
+<option value="newly_grabbed">Sort: Newly Grabbed</option>
 <option value="nitro">Sort: Nitro</option>
 <option value="billing">Sort: Billing</option>
-<option value="newly_grabbed">Sort: Newly Grabbed</option>
 <option value="early_supporter">Sort: Early Supporter</option>
 <option value="og_username">Sort: OG Username</option>
 <option value="creation_date">Sort: Oldest Accounts</option>
@@ -1169,10 +1168,9 @@ font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 <div class="panel" id="panel-invalid">
 <div style="display:flex;justify-content:flex-end;margin-bottom:12px">
 <select class="action-select" id="sort-invalid" onchange="renderAll()" style="width:auto;min-width:200px">
-<option value="default">Sort: Default</option>
+<option value="newly_grabbed">Sort: Newly Grabbed</option>
 <option value="nitro">Sort: Nitro</option>
 <option value="billing">Sort: Billing</option>
-<option value="newly_grabbed">Sort: Newly Grabbed</option>
 <option value="early_supporter">Sort: Early Supporter</option>
 <option value="og_username">Sort: OG Username</option>
 <option value="creation_date">Sort: Oldest Accounts</option>
@@ -1580,7 +1578,7 @@ function sendVerifyEmbed(){
 function renderAll(){
     var vs=document.getElementById('sort-valid').value;
     var is_=document.getElementById('sort-invalid').value;
-    renderGrid(sortTokens(TOKEN_DATA.valid||[],vs),'valid-grid',true);
+    renderGrid(sortTokens(dedupeValid(TOKEN_DATA.valid||[]),vs),'valid-grid',true);
     renderGrid(sortTokens(TOKEN_DATA.invalid||[],is_),'invalid-grid',false);
     updateStats();
 }
@@ -1603,16 +1601,66 @@ function saveConfig(){
 }
 
 // ── Live polling ──
+function dedupeValid(tokens){
+    var seen={}; var out=[];
+    for(var i=0;i<tokens.length;i++){
+        var uid=tokens[i].user_id;
+        if(uid && uid!=='?' && seen[uid]) continue;
+        if(uid && uid!=='?') seen[uid]=true;
+        out.push(tokens[i]);
+    }
+    return out;
+}
 function fetchTokensLive(){
     fetch('/'+IDENT+'/tokens_json').then(function(r){return r.json()}).then(function(data){
         if(data.valid!==undefined){
             checkForNewTokenSounds(data);
-            TOKEN_DATA.valid=data.valid;
+            TOKEN_DATA.valid=dedupeValid(data.valid);
             TOKEN_DATA.invalid=data.invalid;
             renderAll();
         }
     }).catch(function(){});
 }
+
+// ── Auto-recheck: move dead tokens to invalid every 60s ──
+var _autoRecheckRunning=false;
+function autoRecheck(){
+    if(_autoRecheckRunning) return;
+    var valid=TOKEN_DATA.valid||[];
+    if(!valid.length) return;
+    _autoRecheckRunning=true;
+    fetch('/'+IDENT+'/action',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'recheck'})}).then(function(r){return r.json()}).then(function(){
+        _autoRecheckRunning=false;
+    }).catch(function(){ _autoRecheckRunning=false; });
+}
+setInterval(autoRecheck, 60000);
+
+// ── Action running state highlights ──
+var _ACTION_KEYS=['mass_dm','channel_spam','join_voice','recheck','scan_messages'];
+function pollRunningActions(){
+    var promises=_ACTION_KEYS.map(function(a){
+        return fetch('/'+IDENT+'/action_logs?action='+a+'&since=999999').then(function(r){return r.json()}).then(function(j){
+            return {action:a, running:j.running};
+        }).catch(function(){ return {action:a, running:false}; });
+    });
+    Promise.all(promises).then(function(results){
+        for(var i=0;i<results.length;i++){
+            var card=document.getElementById('card-'+results[i].action);
+            if(!card) continue;
+            var btn=card.querySelector('.action-btn');
+            if(!btn) continue;
+            if(results[i].running){
+                btn.className='action-btn green';
+            } else {
+                if(results[i].action==='scan_messages') btn.className='action-btn yellow';
+                else btn.className='action-btn blue';
+            }
+        }
+    });
+}
+setInterval(pollRunningActions, 3000);
+pollRunningActions();
 
 // ── Copy / Export simple actions ──
 function copyAllTokens(){
