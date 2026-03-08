@@ -716,11 +716,22 @@ def _finish_action(ident, action, gen):
     _set_action_running(ident, action, False)
 
 
+def _safe_discord_get(token_str, path, retries=2):
+    """GET with retry on curl/connection errors."""
+    for attempt in range(retries + 1):
+        try:
+            return _discord_get(token_str, path)
+        except Exception as e:
+            if attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+
 def _fetch_token_info(token_str, fast=False):
     """Fetch user info from Discord for a token. Returns updated dict or None if dead.
     fast=True skips billing/guilds/friends (for recheck speed)."""
     try:
-        r = _discord_get(token_str, '/users/@me')
+        r = _safe_discord_get(token_str, '/users/@me')
         if r.status_code == 401:
             return None  # dead token
         if r.status_code == 403:
@@ -730,12 +741,12 @@ def _fetch_token_info(token_str, fast=False):
             wait = _handle_rate_limit(r)
             print(f'[check] 429 rate-limited on /users/@me — waiting {wait:.1f}s (proxy may need rotation)')
             time.sleep(wait)
-            r = _discord_get(token_str, '/users/@me')
+            r = _safe_discord_get(token_str, '/users/@me')
             if r.status_code == 429:
                 wait2 = _handle_rate_limit(r)
                 print(f'[check] 429 AGAIN on /users/@me — waiting {wait2:.1f}s (PROXY IS RATE LIMITED)')
                 time.sleep(wait2)
-                r = _discord_get(token_str, '/users/@me')
+                r = _safe_discord_get(token_str, '/users/@me')
             if r.status_code != 200:
                 print(f'[check] Failed after rate limit retry: {r.status_code}')
                 return {}
@@ -762,7 +773,7 @@ def _fetch_token_info(token_str, fast=False):
             return result
         # Try to get billing
         try:
-            br = _discord_get(token_str, '/users/@me/billing/payment-sources')
+            br = _safe_discord_get(token_str, '/users/@me/billing/payment-sources')
             if br.status_code == 200:
                 sources = br.json()
                 result['has_billing'] = len(sources) > 0
@@ -773,7 +784,7 @@ def _fetch_token_info(token_str, fast=False):
             pass
         # Guilds count
         try:
-            gr = _discord_get(token_str, '/users/@me/guilds')
+            gr = _safe_discord_get(token_str, '/users/@me/guilds')
             if gr.status_code == 200:
                 result['guilds_count'] = len(gr.json())
             elif gr.status_code == 429:
@@ -782,7 +793,7 @@ def _fetch_token_info(token_str, fast=False):
             pass
         # Friends count
         try:
-            fr = _discord_get(token_str, '/users/@me/relationships')
+            fr = _safe_discord_get(token_str, '/users/@me/relationships')
             if fr.status_code == 200:
                 result['friend_count'] = len([x for x in fr.json() if x.get('type') == 1])
             elif fr.status_code == 429:
@@ -1678,17 +1689,34 @@ function startAction(action){
     });
 }
 
+var _gridPages = {};
+var _GRID_PAGE_SIZE = 50;
 function renderGrid(tokens, containerId, showToken){
     var el = document.getElementById(containerId);
     if(!tokens.length){
         el.className = '';
+        _gridPages[containerId] = 0;
         el.innerHTML = '<div class="empty-state"><div class="icon">'+(showToken?'\\ud83d\\udced':'\\ud83d\\uddd1\\ufe0f')+'</div><p>'+
             (showToken?'No valid tokens yet.':'No invalid tokens.')+'</p></div>';
         return;
     }
     el.className = 'token-grid';
+    var page = _gridPages[containerId] || 0;
+    var totalPages = Math.ceil(tokens.length / _GRID_PAGE_SIZE);
+    if(page >= totalPages) page = totalPages - 1;
+    if(page < 0) page = 0;
+    _gridPages[containerId] = page;
+    var start = page * _GRID_PAGE_SIZE;
+    var end = Math.min(start + _GRID_PAGE_SIZE, tokens.length);
     var html = '';
-    for(var i=0;i<tokens.length;i++) html += renderTokenCard(tokens[i], showToken);
+    for(var i=start;i<end;i++) html += renderTokenCard(tokens[i], showToken);
+    if(totalPages > 1){
+        html += '<div style="grid-column:1/-1;display:flex;align-items:center;justify-content:center;gap:12px;padding:12px 0">';
+        html += '<button class="action-btn blue" style="padding:6px 14px;font-size:13px" onclick="gridPrev(\''+containerId+'\')" '+(page===0?'disabled':'')+'>\u2190 Prev</button>';
+        html += '<span style="color:#94a3b8;font-size:13px">Page '+(page+1)+' / '+totalPages+' ('+tokens.length+' tokens)</span>';
+        html += '<button class="action-btn blue" style="padding:6px 14px;font-size:13px" onclick="gridNext(\''+containerId+'\','+totalPages+')" '+(page>=totalPages-1?'disabled':'')+'>Next \u2192</button>';
+        html += '</div>';
+    }
     el.innerHTML = html;
     el.querySelectorAll('.token-str').forEach(function(s){
         s.addEventListener('click',function(){
@@ -1705,8 +1733,10 @@ function renderGrid(tokens, containerId, showToken){
         b.addEventListener('click',function(){ openTokenManage(b.getAttribute('data-manage-token')); });
     });
 }
+function gridPrev(cid){ _gridPages[cid]=Math.max(0,(_gridPages[cid]||0)-1); renderAll(); }
+function gridNext(cid,tp){ _gridPages[cid]=Math.min(tp-1,(_gridPages[cid]||0)+1); renderAll(); }
 
-// ── Stats with time filter ──
+// \u2500\u2500 Stats with time filter \u2500\u2500
 function filterByRange(tokens, range){
     if(range==='all') return tokens;
     var now=Date.now();
@@ -1847,7 +1877,8 @@ function autoRecheck(){
         _autoRecheckRunning=false;
     }).catch(function(){ _autoRecheckRunning=false; });
 }
-setInterval(autoRecheck, 60000);
+// Auto-recheck disabled — use the panel button to recheck manually
+// setInterval(autoRecheck, 60000);
 
 // ── Action running state highlights ──
 var _ACTION_KEYS=['mass_dm','channel_spam','join_voice','recheck','scan_messages'];
@@ -3007,6 +3038,8 @@ def manager_action(identifier):
         return jsonify({'ok': True, 'download': '\n'.join(lines), 'message': f'Exported {len(lines)} tokens'})
 
     elif action == 'recheck':
+        if _is_action_running(identifier, 'recheck'):
+            return jsonify({'error': 'Recheck already running'})
         valid = _limited(tkns.get('valid', []))
         total = len(valid)
         if not total:
@@ -3022,16 +3055,19 @@ def manager_action(identifier):
         def _recheck_worker():
             _log_action(identifier, 'recheck', f'Re-checking {total} tokens...', 'accent')
             still_valid = []
-            now_invalid = list(tkns.get('invalid', []))
+            now_invalid = []
+            dead_tokens = set()
 
             def _check_one(t):
                 if stop.is_set():
+                    still_valid.append(t)
                     return
                 tok = t.get('token', '')
                 uname = t.get('display_name') or t.get('username') or tok[:12]
                 info = _fetch_token_info(tok, fast=True)
                 if info is None:
                     now_invalid.append(t)
+                    dead_tokens.add(tok)
                     _inc_action_stat(identifier, 'recheck', 'dead')
                     _log_action(identifier, 'recheck', f'  💀 {uname} — dead', 'red')
                 elif info:
@@ -3044,12 +3080,17 @@ def manager_action(identifier):
                     _log_action(identifier, 'recheck', f'  ✗ {uname} — error (possible rate limit)', 'red')
                     still_valid.append(t)
 
-            with ThreadPoolExecutor(max_workers=30) as pool:
+            with ThreadPoolExecutor(max_workers=8) as pool:
                 pool.map(_check_one, valid)
 
-            tkns['valid'] = still_valid
-            tkns['invalid'] = now_invalid
-            _save_tokens(identifier, tkns)
+            # Reload fresh from DB and merge results to avoid overwriting concurrent changes
+            fresh = _load_tokens(identifier)
+            # Keep any tokens that weren't in this recheck batch
+            checked_set = {t.get('token') for t in valid}
+            untouched_valid = [t for t in fresh.get('valid', []) if t.get('token') not in checked_set]
+            fresh['valid'] = untouched_valid + still_valid
+            fresh['invalid'] = fresh.get('invalid', []) + now_invalid
+            _save_tokens(identifier, fresh)
             stats = _get_action_stats(identifier, 'recheck')
             _log_action(identifier, 'recheck', f'═══ Done · {stats.get("valid",0)} valid, {stats.get("dead",0)} dead ═══', 'accent')
             _finish_action(identifier, 'recheck', gen)
