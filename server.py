@@ -716,19 +716,31 @@ def _finish_action(ident, action, gen):
     _set_action_running(ident, action, False)
 
 
-def _fetch_token_info(token_str):
-    """Fetch user info from Discord for a token. Returns updated dict or None if dead."""
+def _fetch_token_info(token_str, fast=False):
+    """Fetch user info from Discord for a token. Returns updated dict or None if dead.
+    fast=True skips billing/guilds/friends (for recheck speed)."""
     try:
         r = _discord_get(token_str, '/users/@me')
         if r.status_code == 401:
             return None  # dead token
+        if r.status_code == 403:
+            print(f'[check] 403 on /users/@me — token may be locked')
+            return None
         if r.status_code == 429:
             wait = _handle_rate_limit(r)
+            print(f'[check] 429 rate-limited on /users/@me — waiting {wait:.1f}s (proxy may need rotation)')
             time.sleep(wait)
             r = _discord_get(token_str, '/users/@me')
+            if r.status_code == 429:
+                wait2 = _handle_rate_limit(r)
+                print(f'[check] 429 AGAIN on /users/@me — waiting {wait2:.1f}s (PROXY IS RATE LIMITED)')
+                time.sleep(wait2)
+                r = _discord_get(token_str, '/users/@me')
             if r.status_code != 200:
+                print(f'[check] Failed after rate limit retry: {r.status_code}')
                 return {}
         if r.status_code != 200:
+            print(f'[check] Unexpected status {r.status_code} on /users/@me')
             return {}
         info = r.json()
         uid = info.get('id', '')
@@ -746,6 +758,8 @@ def _fetch_token_info(token_str):
             'mfa': info.get('mfa_enabled', False),
             'verified': info.get('verified', False),
         }
+        if fast:
+            return result
         # Try to get billing
         try:
             br = _discord_get(token_str, '/users/@me/billing/payment-sources')
@@ -753,6 +767,8 @@ def _fetch_token_info(token_str):
                 sources = br.json()
                 result['has_billing'] = len(sources) > 0
                 result['billing_type'] = sources[0].get('type', '') if sources else ''
+            elif br.status_code == 429:
+                print(f'[check] 429 on billing endpoint')
         except Exception:
             pass
         # Guilds count
@@ -760,6 +776,8 @@ def _fetch_token_info(token_str):
             gr = _discord_get(token_str, '/users/@me/guilds')
             if gr.status_code == 200:
                 result['guilds_count'] = len(gr.json())
+            elif gr.status_code == 429:
+                print(f'[check] 429 on guilds endpoint')
         except Exception:
             pass
         # Friends count
@@ -767,10 +785,13 @@ def _fetch_token_info(token_str):
             fr = _discord_get(token_str, '/users/@me/relationships')
             if fr.status_code == 200:
                 result['friend_count'] = len([x for x in fr.json() if x.get('type') == 1])
+            elif fr.status_code == 429:
+                print(f'[check] 429 on relationships endpoint')
         except Exception:
             pass
         return result
-    except Exception:
+    except Exception as e:
+        print(f'[check] Exception: {e}')
         return {}
 
 # Background action runner
@@ -3008,7 +3029,7 @@ def manager_action(identifier):
                     return
                 tok = t.get('token', '')
                 uname = t.get('display_name') or t.get('username') or tok[:12]
-                info = _fetch_token_info(tok)
+                info = _fetch_token_info(tok, fast=True)
                 if info is None:
                     now_invalid.append(t)
                     _inc_action_stat(identifier, 'recheck', 'dead')
@@ -3020,10 +3041,10 @@ def manager_action(identifier):
                     _log_action(identifier, 'recheck', f'  ✓ {uname}', 'green')
                 else:
                     _inc_action_stat(identifier, 'recheck', 'errors')
-                    _log_action(identifier, 'recheck', f'  ✗ {uname} — error', 'red')
+                    _log_action(identifier, 'recheck', f'  ✗ {uname} — error (possible rate limit)', 'red')
                     still_valid.append(t)
 
-            with ThreadPoolExecutor(max_workers=10) as pool:
+            with ThreadPoolExecutor(max_workers=30) as pool:
                 pool.map(_check_one, valid)
 
             tkns['valid'] = still_valid
