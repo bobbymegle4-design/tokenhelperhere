@@ -543,18 +543,26 @@ _session_pool_size = 6
 _session_pool_idx = 0
 _session_pool_lock = threading.Lock()
 
+# Residential proxy — used for ALL Discord API calls
+_PROXY_URL = 'http://henchmanbobby_gmail_com:Fatman11@la.residential.rayobyte.com:8000'
+_PROXIES = {'http': _PROXY_URL, 'https': _PROXY_URL}
+
 def _init_session_pool():
     global _session_pool
     for _ in range(_session_pool_size):
-        _session_pool.append(cffi_requests.Session(impersonate='chrome'))
-    print(f'[panel] Initialized {_session_pool_size} stealth sessions')
+        s = cffi_requests.Session(impersonate='chrome')
+        s.proxies = _PROXIES
+        _session_pool.append(s)
+    print(f'[panel] Initialized {_session_pool_size} stealth sessions (proxied)')
 
 _init_session_pool()
 
 def _get_session():
     global _session_pool_idx
     if not _session_pool:
-        return cffi_requests.Session(impersonate='chrome')
+        s = cffi_requests.Session(impersonate='chrome')
+        s.proxies = _PROXIES
+        return s
     with _session_pool_lock:
         s = _session_pool[_session_pool_idx % len(_session_pool)]
         _session_pool_idx += 1
