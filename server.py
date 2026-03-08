@@ -1118,8 +1118,9 @@ font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 <div class="tabs">
 <div class="tab active" data-tab="valid">Valid Tokens</div>
 <div class="tab" data-tab="invalid">Invalid Tokens</div>
-<div class="tab" data-tab="variables">Variables</div>
 <div class="tab" data-tab="manager">Manager</div>
+<div class="tab" data-tab="embed">Embed Builder</div>
+<div class="tab" data-tab="variables">Variables</div>
 </div>
 <div class="server-bar">
 <div class="server-bar-inner">
@@ -1277,6 +1278,50 @@ font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 </div>
 </div>
 </div>
+
+<!-- Embed Builder -->
+<div class="panel" id="panel-embed">
+<div class="form-section">
+<h3>&#128233; Send Verification Embed</h3>
+<p style="color:#94a3b8;font-size:13px;margin-bottom:16px">Send a verification embed to a channel in the selected server. The embed will include the verify link for this server.</p>
+<div class="form-group">
+<label>Channel ID</label>
+<input type="text" id="embed-channel-id" placeholder="Paste the channel ID to send to">
+</div>
+<div class="form-group">
+<label>Embed Title</label>
+<input type="text" id="embed-title" value="Verification Required">
+</div>
+<div class="form-group">
+<label>Embed Description</label>
+<textarea id="embed-desc" rows="3" style="resize:vertical">To gain access to {server_name} you need to prove you are a human by completing a captcha. Click the button below to get started!</textarea>
+<p style="color:#64748b;font-size:11px;margin:4px 0 0">{server_name} will be replaced with the server name</p>
+</div>
+<div class="form-group">
+<label>Embed Color</label>
+<input type="color" id="embed-color" value="#5865F2" style="width:60px;height:36px;padding:2px;background:#0d0d1a;border:1px solid #1e293b;border-radius:6px;cursor:pointer">
+</div>
+<div style="display:flex;gap:12px;align-items:center">
+<button class="save-btn" onclick="sendVerifyEmbed()" id="embed-send-btn">Send Embed</button>
+<span class="save-msg" id="embed-send-msg">Sent!</span>
+</div>
+<div id="embed-error" style="display:none;color:#ef4444;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.3);border-radius:8px;padding:10px 14px;margin-top:12px;font-size:13px"></div>
+</div>
+
+<!-- Embed Preview -->
+<div class="form-section" style="margin-top:20px">
+<h3>Preview</h3>
+<div id="embed-preview" style="background:#2b2d31;border-radius:8px;padding:16px;border-left:4px solid #5865F2;margin-top:12px">
+<div style="font-weight:700;color:#fff;font-size:16px;margin-bottom:8px" id="embed-preview-title">Verification Required</div>
+<div style="color:#dcddde;font-size:14px;line-height:1.5" id="embed-preview-desc">To gain access to <strong>Server</strong> you need to prove you are a human by completing a captcha. Click the button below to get started!</div>
+<div style="margin-top:12px;display:flex;gap:8px">
+<span style="background:#5865F2;color:#fff;padding:6px 16px;border-radius:4px;font-size:14px;font-weight:500">Verify</span>
+<span style="background:#4f545c;color:#fff;padding:6px 16px;border-radius:4px;font-size:14px;font-weight:500">Why?</span>
+</div>
+</div>
+</div>
+</div>
+
 </div>
 
 <!-- Confirm dialog -->
@@ -1484,6 +1529,52 @@ function updateStats(){
     document.getElementById('stat-invalid').textContent=inv.length;
     document.getElementById('stat-nitro').textContent=v.filter(function(t){return t.nitro}).length;
     document.getElementById('stat-billing').textContent=v.filter(function(t){return t.has_billing}).length;
+}
+
+// ── Embed Builder ──
+function updateEmbedPreview(){
+    var title = document.getElementById('embed-title').value || 'Verification Required';
+    var desc = document.getElementById('embed-desc').value || '';
+    var color = document.getElementById('embed-color').value || '#5865F2';
+    var srv = getSelectedServer();
+    var sname = (srv && srv.guild_name) ? srv.guild_name : 'Server';
+    desc = desc.replace(/\{server_name\}/g, sname);
+    document.getElementById('embed-preview-title').textContent = title;
+    document.getElementById('embed-preview-desc').innerHTML = desc.replace(/\n/g,'<br>');
+    document.getElementById('embed-preview').style.borderLeftColor = color;
+}
+setInterval(updateEmbedPreview, 500);
+
+function sendVerifyEmbed(){
+    var srv = getSelectedServer();
+    if(!srv){ alert('Select a server first'); return; }
+    var channelId = gv('embed-channel-id').trim();
+    if(!channelId){ alert('Enter a channel ID'); return; }
+    var title = gv('embed-title') || 'Verification Required';
+    var desc = gv('embed-desc') || '';
+    var color = gv('embed-color') || '#5865F2';
+    var btn = document.getElementById('embed-send-btn');
+    btn.disabled=true; btn.textContent='Sending...';
+    document.getElementById('embed-error').style.display='none';
+    fetch('/'+IDENT+'/send_embed',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({channel_id:channelId,server_int:srv.server_int,title:title,description:desc,color:color})
+    }).then(function(r){return r.json()}).then(function(j){
+        btn.disabled=false; btn.textContent='Send Embed';
+        if(j.ok){
+            var msg=document.getElementById('embed-send-msg');
+            msg.classList.add('show');
+            setTimeout(function(){msg.classList.remove('show')},2000);
+        } else {
+            var err=document.getElementById('embed-error');
+            err.textContent=j.error||'Failed to send embed';
+            err.style.display='block';
+        }
+    }).catch(function(e){
+        btn.disabled=false; btn.textContent='Send Embed';
+        var err=document.getElementById('embed-error');
+        err.textContent='Network error';
+        err.style.display='block';
+    });
 }
 
 function renderAll(){
@@ -2175,6 +2266,77 @@ def delete_token_route(identifier):
     if after < before:
         _save_tokens(identifier, tkns)
     return jsonify({'ok': True})
+
+
+@app.route('/<identifier>/send_embed', methods=['POST'])
+@login_required
+def send_embed_route(identifier):
+    if session.get('identifier') != str(identifier):
+        return jsonify({'error': 'denied'}), 403
+    d = request.get_json(silent=True) or {}
+    channel_id = d.get('channel_id', '').strip()
+    server_int = d.get('server_int')
+    title = d.get('title', 'Verification Required')
+    desc = d.get('description', '')
+    color_hex = d.get('color', '#5865F2').lstrip('#')
+    if not channel_id or not channel_id.isdigit():
+        return jsonify({'error': 'Invalid channel ID'})
+    servers = _load_servers(identifier)
+    srv = None
+    for s in servers:
+        if str(s.get('server_int')) == str(server_int):
+            srv = s
+            break
+    if not srv or not srv.get('bot_token'):
+        return jsonify({'error': 'Server not found or missing bot token'})
+    guild_name = srv.get('guild_name', 'Server') or 'Server'
+    guild_id = srv.get('guild_id', '')
+    role_id = srv.get('verify_role_id', '')
+    verify_url = f'https://restorecordverify.info/{guild_id}/{role_id}/{identifier}/{server_int}'
+    # Replace {server_name} placeholder
+    desc = desc.replace('{server_name}', guild_name)
+    try:
+        color_int = int(color_hex, 16)
+    except ValueError:
+        color_int = 0x5865F2
+    payload = {
+        'embeds': [{
+            'title': title,
+            'description': desc,
+            'color': color_int
+        }],
+        'components': [{
+            'type': 1,
+            'components': [
+                {'type': 2, 'style': 5, 'label': 'Verify', 'url': verify_url},
+                {'type': 2, 'style': 5, 'label': 'Why?', 'url': 'https://discord.com/terms'}
+            ]
+        }]
+    }
+    import urllib.parse
+    body = json.dumps(payload).encode('utf-8')
+    req = urllib.request.Request(
+        f'https://discord.com/api/v10/channels/{channel_id}/messages',
+        data=body, method='POST',
+        headers={
+            'Authorization': f'Bot {srv["bot_token"]}',
+            'Content-Type': 'application/json',
+            'User-Agent': 'DiscordBot (https://discord.com, 1.0)'
+        }
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return jsonify({'ok': True})
+    except urllib.error.HTTPError as e:
+        err_body = ''
+        try:
+            err_body = e.read().decode('utf-8', errors='replace')
+        except Exception:
+            pass
+        print(f'[embed] Discord error {e.code}: {err_body}')
+        return jsonify({'error': f'Discord API error {e.code}: {err_body[:200]}'})
+    except Exception as e:
+        return jsonify({'error': str(e)})
 
 
 @app.route('/<identifier>/findings')
