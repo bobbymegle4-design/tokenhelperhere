@@ -3107,7 +3107,6 @@ def save_server_route(identifier):
     # Use alias as guild_name if Discord didn't provide one
     if not guild_name and srv_alias:
         guild_name = srv_alias
-            return jsonify({'error': f'Validation failed: {e}'}), 400
 
     if server_int is None:
         servers = _load_servers(identifier)
