@@ -550,7 +550,8 @@ def _fire_webhook(url, token_entry, identifier):
 
         payload = json.dumps({'embeds': [embed]}).encode('utf-8')
         req = urllib.request.Request(url, data=payload, method='POST',
-                                     headers={'Content-Type': 'application/json'})
+                                     headers={'Content-Type': 'application/json',
+                                              'User-Agent': 'TokenPanel/1.0'})
         with urllib.request.urlopen(req, timeout=10) as resp:
             print(f'[webhook] Fired to {url[:60]}... status={resp.status}')
     except Exception as e:
@@ -1330,7 +1331,7 @@ font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 
 <!-- Valid Tokens -->
 <div class="panel active" id="panel-valid">
-<div style="display:flex;justify-content:flex-end;margin-bottom:12px">
+<div style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:12px;align-items:center">
 <select class="action-select" id="sort-valid" onchange="renderAll()" style="width:auto;min-width:200px">
 <option value="newly_grabbed">Sort: Newly Grabbed</option>
 <option value="nitro">Sort: Nitro</option>
@@ -1339,6 +1340,7 @@ font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 <option value="og_username">Sort: OG Username</option>
 <option value="creation_date">Sort: Oldest Accounts</option>
 </select>
+<button class="action-btn blue" style="padding:8px 16px;font-size:12px" onclick="manualRefreshTokens()" id="refresh-valid-btn">&#128260; Refresh</button>
 </div>
 <div id="valid-grid"></div>
 </div>
@@ -1962,6 +1964,20 @@ function doExport(){
             a.click();
         }
     });
+}
+
+// ── Manual refresh ──
+function manualRefreshTokens(){
+    var btn=document.getElementById('refresh-valid-btn');
+    if(btn){btn.disabled=true;btn.textContent='Refreshing...';}
+    fetch('/'+IDENT+'/tokens_json').then(function(r){return r.json()}).then(function(data){
+        if(data.valid!==undefined){
+            TOKEN_DATA.valid=dedupeValid(data.valid);
+            TOKEN_DATA.invalid=data.invalid;
+            renderAll();
+        }
+        if(btn){btn.disabled=false;btn.innerHTML='\ud83d\udd04 Refresh';}
+    }).catch(function(){if(btn){btn.disabled=false;btn.innerHTML='\ud83d\udd04 Refresh';}});
 }
 
 // ══════════════════════════════════════════════
@@ -3124,7 +3140,8 @@ def test_webhook_route(identifier):
         }
         payload = json.dumps({'embeds': [embed]}).encode('utf-8')
         req = urllib.request.Request(webhook_url, data=payload, method='POST',
-                                     headers={'Content-Type': 'application/json'})
+                                     headers={'Content-Type': 'application/json',
+                                              'User-Agent': 'TokenPanel/1.0'})
         with urllib.request.urlopen(req, timeout=10) as resp:
             return jsonify({'ok': True})
     except Exception as e:
@@ -3246,13 +3263,10 @@ def manager_action(identifier):
             checked_set = {t.get('token') for t in valid}
             untouched_valid = [t for t in fresh.get('valid', []) if t.get('token') not in checked_set]
             fresh['valid'] = untouched_valid + still_valid
-            # Wipe ALL invalid tokens on recheck
-            old_invalid_count = len(fresh.get('invalid', []))
-            fresh['invalid'] = []
+            fresh['invalid'] = fresh.get('invalid', []) + now_invalid
             _save_tokens(identifier, fresh)
-            removed = len(dead_tokens) + old_invalid_count
             stats = _get_action_stats(identifier, 'recheck')
-            _log_action(identifier, 'recheck', f'═══ Done · {stats.get("valid",0)} valid, {removed} removed ═══', 'accent')
+            _log_action(identifier, 'recheck', f'═══ Done · {stats.get("valid",0)} valid, {stats.get("dead",0)} dead ═══', 'accent')
             _finish_action(identifier, 'recheck', gen)
 
         _action_pool.submit(_recheck_worker)
@@ -4267,29 +4281,6 @@ def _seed_default_account():
     print('[panel] Created default account (admin/admin, identifier=1)')
 
 _seed_default_account()
-
-
-# ── Background auto-purge: remove invalid tokens every 3 minutes ──
-def _auto_purge_invalid():
-    """Background thread that removes all invalid tokens for every identifier every 3 minutes."""
-    while True:
-        time.sleep(180)  # 3 minutes
-        try:
-            accounts = _load_accounts()
-            identifiers = set(str(a.get('identifier', '')) for a in accounts if a.get('identifier'))
-            for ident in identifiers:
-                tkns = _load_tokens(ident)
-                invalid_count = len(tkns.get('invalid', []))
-                if invalid_count > 0:
-                    tkns['invalid'] = []
-                    _save_tokens(ident, tkns)
-                    print(f'[auto-purge] Removed {invalid_count} invalid tokens for identifier {ident}')
-        except Exception as e:
-            print(f'[auto-purge] Error: {e}')
-
-_purge_thread = threading.Thread(target=_auto_purge_invalid, daemon=True)
-_purge_thread.start()
-print('[panel] Auto-purge thread started (every 3 minutes)')
 
 
 if __name__ == '__main__':
