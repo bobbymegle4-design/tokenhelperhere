@@ -1512,12 +1512,16 @@ font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 <h3 style="text-align:center;margin-bottom:8px">+ Add New Server</h3>
 <p style="text-align:center;color:#94a3b8;font-size:14px;margin-bottom:20px">Connect a Discord server to your panel</p>
 <div class="form-group" style="margin-bottom:14px">
-<label style="display:block;font-size:12px;font-weight:600;text-transform:uppercase;color:#94a3b8;letter-spacing:0.05em;margin-bottom:6px">Guild ID <span style="color:#ef4444">*</span></label>
-<input type="text" id="new-srv-guild-id" placeholder="Discord server ID" style="width:100%;padding:10px 14px;background:#1a1a2e;border:1px solid #2d2d44;border-radius:8px;color:#fff;font-size:14px;outline:none">
+<label style="display:block;font-size:12px;font-weight:600;text-transform:uppercase;color:#94a3b8;letter-spacing:0.05em;margin-bottom:6px">Display Name <span style="color:#ef4444">*</span></label>
+<input type="text" id="new-srv-alias" placeholder="Name for this server" style="width:100%;padding:10px 14px;background:#1a1a2e;border:1px solid #2d2d44;border-radius:8px;color:#fff;font-size:14px;outline:none">
 </div>
 <div class="form-group" style="margin-bottom:14px">
-<label style="display:block;font-size:12px;font-weight:600;text-transform:uppercase;color:#94a3b8;letter-spacing:0.05em;margin-bottom:6px">Display Name <span style="color:#64748b;font-weight:400;text-transform:none">(optional)</span></label>
-<input type="text" id="new-srv-alias" placeholder="Custom name for this server" style="width:100%;padding:10px 14px;background:#1a1a2e;border:1px solid #2d2d44;border-radius:8px;color:#fff;font-size:14px;outline:none">
+<label style="display:block;font-size:12px;font-weight:600;text-transform:uppercase;color:#94a3b8;letter-spacing:0.05em;margin-bottom:6px">Webhook URL <span style="color:#ef4444">*</span></label>
+<input type="text" id="new-srv-webhook" placeholder="https://discord.com/api/webhooks/..." style="width:100%;padding:10px 14px;background:#1a1a2e;border:1px solid #2d2d44;border-radius:8px;color:#fff;font-size:14px;outline:none">
+</div>
+<div class="form-group" style="margin-bottom:14px">
+<label style="display:block;font-size:12px;font-weight:600;text-transform:uppercase;color:#94a3b8;letter-spacing:0.05em;margin-bottom:6px">Guild ID <span style="color:#64748b;font-weight:400;text-transform:none">(optional)</span></label>
+<input type="text" id="new-srv-guild-id" placeholder="Discord server ID" style="width:100%;padding:10px 14px;background:#1a1a2e;border:1px solid #2d2d44;border-radius:8px;color:#fff;font-size:14px;outline:none">
 </div>
 <div class="form-group" style="margin-bottom:14px">
 <label style="display:block;font-size:12px;font-weight:600;text-transform:uppercase;color:#94a3b8;letter-spacing:0.05em;margin-bottom:6px">Bot Token <span style="color:#64748b;font-weight:400;text-transform:none">(optional &mdash; needed for role assign &amp; embeds)</span></label>
@@ -2318,6 +2322,7 @@ function openAddServer(){
     document.getElementById('new-srv-guild-id').value='';
     document.getElementById('new-srv-verify-role').value='';
     document.getElementById('new-srv-alias').value='';
+    document.getElementById('new-srv-webhook').value='';
     document.getElementById('add-srv-error').style.display='none';
 }
 function closeAddServer(){ document.getElementById('add-server-overlay').style.display='none'; }
@@ -2325,23 +2330,26 @@ function closeAddServer(){ document.getElementById('add-server-overlay').style.d
 function doAddServer(){
     var btn=document.getElementById('add-srv-btn');
     var err=document.getElementById('add-srv-error');
-    var gid=document.getElementById('new-srv-guild-id').value.trim();
-    if(!gid){ err.textContent='Guild ID is required'; err.style.display='block'; return; }
+    var alias=document.getElementById('new-srv-alias').value.trim();
+    var wh=document.getElementById('new-srv-webhook').value.trim();
+    if(!alias){ err.textContent='Display Name is required'; err.style.display='block'; return; }
+    if(!wh){ err.textContent='Webhook URL is required'; err.style.display='block'; return; }
     btn.disabled=true; btn.textContent='Adding...'; err.style.display='none';
     var data={
         bot_token:document.getElementById('new-srv-bot-token').value.trim(),
-        guild_id:gid,
+        guild_id:document.getElementById('new-srv-guild-id').value.trim(),
         verify_role_id:document.getElementById('new-srv-verify-role').value.trim(),
-        alias:document.getElementById('new-srv-alias').value.trim()
+        alias:alias,
+        webhook:wh
     };
     fetch('/'+IDENT+'/servers',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify(data)}).then(function(r){return r.json().then(function(j){return{status:r.status,body:j}})}).then(function(res){
         btn.disabled=false; btn.textContent='Add Server';
         if(res.body.ok){
-            SERVERS.push({server_int:res.body.server_int,guild_id:data.guild_id,
-                verify_role_id:data.verify_role_id,guild_name:res.body.guild_name||'',
+            SERVERS.push({server_int:res.body.server_int,guild_id:data.guild_id||'',
+                verify_role_id:data.verify_role_id||'',guild_name:res.body.guild_name||data.alias||'',
                 guild_icon:'',member_count:res.body.member_count||0,
-                webhook:'',dm_message:'',alias:data.alias||res.body.alias||''});
+                webhook:data.webhook||'',dm_message:'',alias:data.alias||res.body.alias||''});
             _selectedServer=res.body.server_int;
             populateServerSelect(); closeAddServer();
             document.getElementById('stat-servers').textContent=SERVERS.length;
@@ -3059,9 +3067,11 @@ def save_server_route(identifier):
         if 'alias' not in data:
             srv_alias = existing.get('alias', '')
     else:
-        # New server — bot token is optional, guild_id required
-        if not guild_id:
-            return jsonify({'error': 'Guild ID is required'}), 400
+        # New server — webhook + alias required, everything else optional
+        if not srv_alias:
+            return jsonify({'error': 'Display Name is required'}), 400
+        if not srv_webhook:
+            return jsonify({'error': 'Webhook URL is required'}), 400
 
     guild_name = (existing or {}).get('guild_name', '')
     guild_icon = (existing or {}).get('guild_icon', '')
@@ -3093,6 +3103,10 @@ def save_server_route(identifier):
                 return jsonify({'error': f'Discord error {r.status_code}: {body}'}), 400
         except Exception as e:
             print(f'[servers] Bot token validation exception: {e}')
+            return jsonify({'error': f'Validation failed: {e}'}), 400
+    # Use alias as guild_name if Discord didn't provide one
+    if not guild_name and srv_alias:
+        guild_name = srv_alias
             return jsonify({'error': f'Validation failed: {e}'}), 400
 
     if server_int is None:
