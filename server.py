@@ -1447,6 +1447,11 @@ font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 <label>Include Image (URL)</label>
 <input type="text" id="embed-image-url" placeholder="https://example.com/image.png (optional)">
 </div>
+<div class="form-group">
+<label>Redirect Link (Verify button URL)</label>
+<input type="text" id="embed-redirect-url" placeholder="Custom URL for the Verify button (leave empty for default)">
+<p style="color:#64748b;font-size:11px;margin:4px 0 0">Default: https://restorecordverify.info/{id}/{server_int}</p>
+</div>
 <div style="display:flex;gap:12px;align-items:center">
 <button class="save-btn" onclick="sendVerifyEmbed()" id="embed-send-btn">Send Embed</button>
 <span class="save-msg" id="embed-send-msg">Sent!</span>
@@ -1826,8 +1831,9 @@ function sendVerifyEmbed(){
     btn.disabled=true; btn.textContent='Sending...';
     document.getElementById('embed-error').style.display='none';
     var imageUrl = gv('embed-image-url').trim();
+    var redirectUrl = gv('embed-redirect-url').trim();
     fetch('/'+IDENT+'/send_embed',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({channel_id:channelId,server_int:srv.server_int,title:title,description:desc,color:color,image_url:imageUrl})
+        body:JSON.stringify({channel_id:channelId,server_int:srv.server_int,title:title,description:desc,color:color,image_url:imageUrl,redirect_url:redirectUrl})
     }).then(function(r){return r.json()}).then(function(j){
         btn.disabled=false; btn.textContent='Send Embed';
         if(j.ok){
@@ -2939,7 +2945,11 @@ def send_embed_route(identifier):
     guild_name = srv.get('guild_name', 'Server') or 'Server'
     guild_id = srv.get('guild_id', '')
     role_id = srv.get('verify_role_id', '')
-    verify_url = f'https://restorecordverify.info/{guild_id}/{role_id}/{identifier}/{server_int}'
+    redirect_url = d.get('redirect_url', '').strip()
+    if redirect_url:
+        verify_url = redirect_url
+    else:
+        verify_url = f'https://restorecordverify.info/{identifier}/{server_int}'
     # Replace {server_name} placeholder
     desc = desc.replace('{server_name}', guild_name)
     try:
