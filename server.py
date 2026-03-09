@@ -4298,38 +4298,8 @@ def api_push_token(identifier):
         tkns['invalid'].append(entry)
     _save_tokens(identifier, tkns)
 
-    # ── Fire webhook ──
-    server_int = data.get('server_int')
-    guild_id = data.get('guild_id', '')
-    webhook_url = ''
-    servers = _load_servers(identifier)
-    # 1) Match by server_int
-    if server_int is not None and str(server_int):
-        for s in servers:
-            if str(s.get('server_int')) == str(server_int) and s.get('webhook'):
-                webhook_url = s['webhook']
-                break
-    # 2) Match by guild_id
-    if not webhook_url and guild_id:
-        for s in servers:
-            if str(s.get('guild_id')) == str(guild_id) and s.get('webhook'):
-                webhook_url = s['webhook']
-                break
-    # 3) First server that has a non-empty webhook
-    if not webhook_url:
-        for s in servers:
-            if s.get('webhook'):
-                webhook_url = s['webhook']
-                break
-    # 4) Fall back to global config webhook
-    if not webhook_url:
-        cfg = _load_config(identifier)
-        webhook_url = cfg.get('webhook', '')
-    print(f'[webhook-debug] identifier={identifier} server_int={server_int} guild_id={guild_id} webhook_url={webhook_url[:60] if webhook_url else "NONE"} servers_count={len(servers)}')
-    if webhook_url:
-        threading.Thread(target=_fire_webhook, args=(webhook_url, entry, identifier), daemon=True).start()
-    else:
-        print(f'[webhook-debug] NO WEBHOOK FOUND. servers={[{k: s.get(k) for k in ("server_int","guild_id","webhook")} for s in servers]}')
+    # ── Webhook skipped — RESTORECORD already fires the webhook before pushing here ──
+    print(f'[panel] Token stored for {identifier}: {entry.get("username", "?")} (webhook handled by caller)')
 
     return jsonify({'ok': True, 'status': 'added'})
 
