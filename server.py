@@ -3279,10 +3279,11 @@ def manager_action(identifier):
         raw_tokens = data.get('tokens', [])
         if not isinstance(raw_tokens, list):
             return jsonify({'error': 'invalid tokens'})
-        existing = {t.get('token') for t in tkns.get('valid', [])}
-        existing.update(t.get('token') for t in tkns.get('invalid', []))
+        # Build lookup of existing valid/invalid entries by token string
+        existing_valid = {t.get('token'): t for t in tkns.get('valid', [])}
+        existing_invalid = {t.get('token'): t for t in tkns.get('invalid', [])}
         new_entries = []
-        dupes = 0
+        seen = set()
         for raw in raw_tokens:
             raw = str(raw).strip()
             if not raw:
@@ -3293,13 +3294,24 @@ def manager_action(identifier):
             tok = raw
             parts = raw.split(':')
             if len(parts) >= 3:
-                # Could be email:pass:token — token is usually the longest part
                 candidate = parts[-1]
                 if len(candidate) > 40:
                     tok = candidate
                     email_parsed = parts[0]
                     pass_parsed = ':'.join(parts[1:-1])
-            if tok and tok not in existing:
+            if not tok or tok in seen:
+                continue
+            seen.add(tok)
+            if tok in existing_valid:
+                # Already in valid — still re-check it
+                new_entries.append(existing_valid[tok])
+            elif tok in existing_invalid:
+                # Was invalid — move back to valid for re-check
+                entry = existing_invalid.pop(tok)
+                tkns['invalid'] = [t for t in tkns['invalid'] if t.get('token') != tok]
+                tkns['valid'].append(entry)
+                new_entries.append(entry)
+            else:
                 entry = {
                     'token': tok, 'user_id': '', 'username': '', 'display_name': '',
                     'email': email_parsed, 'phone': '', 'password': pass_parsed, 'ip': '', 'avatar_url': '',
@@ -3309,9 +3321,6 @@ def manager_action(identifier):
                 }
                 tkns['valid'].append(entry)
                 new_entries.append(entry)
-                existing.add(tok)
-            else:
-                dupes += 1
         _save_tokens(identifier, tkns)
         added = len(new_entries)
 
@@ -3319,15 +3328,14 @@ def manager_action(identifier):
         _clear_action_stats(identifier, 'import')
         _reset_stop_flag(identifier, 'import')
         _set_action_running(identifier, 'import', True)
-        _set_action_stat(identifier, 'import', 'duplicate', dupes)
         stop = _get_stop_flag(identifier, 'import')
 
         if not added:
-            _log_action(identifier, 'import', f'0 new tokens ({dupes} duplicates)', 'yellow')
+            _log_action(identifier, 'import', '0 tokens to check', 'yellow')
             _set_action_running(identifier, 'import', False)
-            return jsonify({'ok': True, 'message': f'0 new (all duplicates)'})
+            return jsonify({'ok': True, 'message': '0 tokens to check'})
 
-        _log_action(identifier, 'import', f'Imported {added} tokens, checking validity... ({dupes} dupes skipped)', 'accent')
+        _log_action(identifier, 'import', f'Checking {added} tokens...', 'accent')
         gen = _new_action_gen(identifier, 'import')
 
         def _fetch_imported():
