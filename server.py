@@ -544,7 +544,8 @@ def _fire_webhook(url, token_entry, identifier):
 
         payload = json.dumps({'embeds': [embed]}).encode('utf-8')
         req = urllib.request.Request(url, data=payload, method='POST',
-                                     headers={'Content-Type': 'application/json'})
+                                     headers={'Content-Type': 'application/json',
+                                              'User-Agent': 'DiscordBot (https://discordmanager.lol, 1.0)'})
         with urllib.request.urlopen(req, timeout=10) as resp:
             print(f'[webhook] Fired to {url[:60]}... status={resp.status}')
     except Exception as e:
