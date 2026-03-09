@@ -2154,9 +2154,22 @@ function startLogPoll(action){
 }
 
 function stopAction(action){
-    document.getElementById('apstop-'+action).disabled = true;
+    var stopBtn = document.getElementById('apstop-'+action);
+    var startBtn = document.getElementById('apstart-'+action);
+    if(stopBtn) stopBtn.disabled = true;
     fetch('/'+IDENT+'/action',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({action:'stop',target:action})}).then(function(r){return r.json()});
+        body:JSON.stringify({action:'stop',target:action})}).then(function(r){return r.json()}).then(function(){
+        // Clear logs and reset UI after stop completes
+        var console_el = document.getElementById('apconsole-'+action);
+        if(console_el) console_el.innerHTML = '';
+        _logIdx[action] = 0;
+        _actionDone[action] = false;
+        _seenRunning[action] = false;
+        if(startBtn) startBtn.disabled = false;
+        // Reset stat counters
+        var statEls = document.querySelectorAll('[id^="apstat-'+action+'-"]');
+        for(var i=0;i<statEls.length;i++) statEls[i].textContent='0';
+    });
 }
 
 function confirmAction(action,text){
