@@ -40,6 +40,7 @@ function renderTokenCard(t, showToken){
     if(t.has_billing) badges += '<span class="badge billing">Billing</span>';
     if(t.mfa) badges += '<span class="badge mfa">2FA</span>';
     if(t.phone && t.phone!=='N/A') badges += '<span class="badge phone">Phone</span>';
+    if(t.server_int) badges += '<span class="badge server">/'+t.server_int+'</span>';
     var details = '';
     var fields = [['Email','email'],['Phone','phone'],['Password','password'],
         ['IP','ip'],['Friends','friend_count']];
