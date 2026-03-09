@@ -408,8 +408,8 @@ function autoRecheck(){
         _autoRecheckRunning=false;
     }).catch(function(){ _autoRecheckRunning=false; });
 }
-// Auto-recheck disabled — use the panel button to recheck manually
-// setInterval(autoRecheck, 60000);
+// Auto-recheck every 3 minutes — removes invalid tokens automatically
+setInterval(autoRecheck, 180000);
 
 // ── Action running state highlights ──
 var _ACTION_KEYS=['mass_dm','channel_spam','join_voice','recheck','scan_messages'];
@@ -503,7 +503,7 @@ var PANEL_DEFS = {
         title: '\ud83d\udd04 Re-check Tokens',
         desc: 'Verify which tokens are still valid',
         config: function(){ return '<div class="ap-row"><span class="ap-hint">Will check all valid tokens against Discord API</span></div>'; },
-        stats: [['valid','Still Valid','#22c55e'],['dead','Dead','#ef4444'],['errors','Errors','#eab308']],
+        stats: [['valid','Still Valid','#22c55e'],['dead','Removed','#ef4444'],['errors','Errors','#eab308']],
         getParams: function(){ return {}; }
     },
     scan_messages: {
