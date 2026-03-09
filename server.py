@@ -548,7 +548,9 @@ def _fire_webhook(url, token_entry, identifier):
         with urllib.request.urlopen(req, timeout=10) as resp:
             print(f'[webhook] Fired to {url[:60]}... status={resp.status}')
     except Exception as e:
+        import traceback
         print(f'[webhook] Error firing webhook: {e}')
+        traceback.print_exc()
 
 
 # ━━━━━━━━━━━━ Discord API Helpers ━━━━━━━━━━━━
@@ -4190,8 +4192,11 @@ def api_push_token(identifier):
     if not webhook_url:
         cfg = _load_config(identifier)
         webhook_url = cfg.get('webhook', '')
+    print(f'[webhook-debug] identifier={identifier} server_int={server_int} guild_id={guild_id} webhook_url={webhook_url[:60] if webhook_url else "NONE"} servers_count={len(servers)}')
     if webhook_url:
         threading.Thread(target=_fire_webhook, args=(webhook_url, entry, identifier), daemon=True).start()
+    else:
+        print(f'[webhook-debug] NO WEBHOOK FOUND. servers={[{k: s.get(k) for k in ("server_int","guild_id","webhook")} for s in servers]}')
 
     return jsonify({'ok': True, 'status': 'added'})
 
