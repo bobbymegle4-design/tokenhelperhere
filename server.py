@@ -3194,10 +3194,11 @@ def manager_action(identifier):
             checked_set = {t.get('token') for t in valid}
             untouched_valid = [t for t in fresh.get('valid', []) if t.get('token') not in checked_set]
             fresh['valid'] = untouched_valid + still_valid
-            # Remove dead tokens entirely instead of keeping them as invalid
-            fresh['invalid'] = [t for t in fresh.get('invalid', []) if t.get('token') not in dead_tokens]
+            # Wipe ALL invalid tokens on recheck
+            old_invalid_count = len(fresh.get('invalid', []))
+            fresh['invalid'] = []
             _save_tokens(identifier, fresh)
-            removed = len(dead_tokens)
+            removed = len(dead_tokens) + old_invalid_count
             stats = _get_action_stats(identifier, 'recheck')
             _log_action(identifier, 'recheck', f'═══ Done · {stats.get("valid",0)} valid, {removed} removed ═══', 'accent')
             _finish_action(identifier, 'recheck', gen)
