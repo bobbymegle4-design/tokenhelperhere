@@ -1970,8 +1970,8 @@ function manualRefreshTokens(){
             TOKEN_DATA.invalid=data.invalid;
             renderAll();
         }
-        if(btn){btn.disabled=false;btn.innerHTML='\ud83d\udd04 Refresh';}
-    }).catch(function(){if(btn){btn.disabled=false;btn.innerHTML='\ud83d\udd04 Refresh';}});
+        if(btn){btn.disabled=false;btn.innerHTML='&#128260; Refresh';}
+    }).catch(function(){if(btn){btn.disabled=false;btn.innerHTML='&#128260; Refresh';}});
 }
 
 // ══════════════════════════════════════════════
