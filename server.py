@@ -3327,31 +3327,57 @@ def manager_action(identifier):
             _set_action_running(identifier, 'import', False)
             return jsonify({'ok': True, 'message': f'0 new (all duplicates)'})
 
-        _log_action(identifier, 'import', f'Imported {added} tokens, fetching info... ({dupes} dupes skipped)', 'accent')
+        _log_action(identifier, 'import', f'Imported {added} tokens, checking validity... ({dupes} dupes skipped)', 'accent')
         gen = _new_action_gen(identifier, 'import')
 
         def _fetch_imported():
+            # Phase 1: Quick parallel validity check — all tokens at once
+            alive = []
             dead = []
-            for i, entry in enumerate(new_entries):
-                if stop.is_set():
-                    _log_action(identifier, 'import', '⏹ Stopped', 'yellow')
-                    break
-                tok = entry['token']
-                info = _fetch_token_info(tok)
-                if info is None:
-                    dead.append(entry)
-                    _inc_action_stat(identifier, 'import', 'dead')
-                    _log_action(identifier, 'import', f'  [{i+1}] 💀 dead', 'red')
-                elif info:
-                    entry.update(info)
-                    _upsert_token(identifier, entry, is_valid=True)
-                    _inc_action_stat(identifier, 'import', 'added')
-                    uname = info.get('display_name') or info.get('username') or tok[:12]
-                    _log_action(identifier, 'import', f'  [{i+1}] ✓ {uname}', 'green')
-                else:
-                    _inc_action_stat(identifier, 'import', 'added')
-                    _log_action(identifier, 'import', f'  [{i+1}] ✓ (no info)', 'dim')
+            alive_lock = threading.Lock()
 
+            def _quick_check(i, entry):
+                if stop.is_set():
+                    return
+                tok = entry['token']
+                try:
+                    r = _safe_discord_get(tok, '/users/@me')
+                    if r.status_code in (401, 403):
+                        with alive_lock:
+                            dead.append(entry)
+                        _inc_action_stat(identifier, 'import', 'dead')
+                        _log_action(identifier, 'import', f'  [{i+1}] 💀 dead', 'red')
+                    elif r.status_code == 429:
+                        wait = _handle_rate_limit(r)
+                        time.sleep(wait)
+                        r2 = _safe_discord_get(tok, '/users/@me')
+                        if r2.status_code in (401, 403):
+                            with alive_lock:
+                                dead.append(entry)
+                            _inc_action_stat(identifier, 'import', 'dead')
+                            _log_action(identifier, 'import', f'  [{i+1}] 💀 dead', 'red')
+                        else:
+                            with alive_lock:
+                                alive.append(entry)
+                            _inc_action_stat(identifier, 'import', 'added')
+                            _log_action(identifier, 'import', f'  [{i+1}] ✓ alive', 'green')
+                    else:
+                        with alive_lock:
+                            alive.append(entry)
+                        _inc_action_stat(identifier, 'import', 'added')
+                        _log_action(identifier, 'import', f'  [{i+1}] ✓ alive', 'green')
+                except Exception:
+                    with alive_lock:
+                        alive.append(entry)
+                    _inc_action_stat(identifier, 'import', 'added')
+                    _log_action(identifier, 'import', f'  [{i+1}] ✓ (check failed, kept)', 'dim')
+
+            _log_action(identifier, 'import', f'Phase 1: Checking {len(new_entries)} tokens (all parallel)...', 'accent')
+            with ThreadPoolExecutor(max_workers=len(new_entries)) as pool:
+                for i, entry in enumerate(new_entries):
+                    pool.submit(_quick_check, i, entry)
+
+            # Move dead tokens to invalid
             if dead:
                 tkns_fresh = _load_tokens(identifier)
                 dead_set = {e['token'] for e in dead}
@@ -3361,7 +3387,36 @@ def manager_action(identifier):
                 _save_tokens(identifier, tkns_fresh)
 
             stats = _get_action_stats(identifier, 'import')
-            _log_action(identifier, 'import', f'═══ Done · {stats.get("added",0)} added, {stats.get("dead",0)} dead ═══', 'accent')
+            _log_action(identifier, 'import', f'═══ Phase 1 done · {stats.get("added",0)} alive, {stats.get("dead",0)} dead ═══', 'accent')
+
+            if not alive or stop.is_set():
+                _finish_action(identifier, 'import', gen)
+                return
+
+            # Phase 2: Fetch full profile data for alive tokens (parallel, background)
+            _log_action(identifier, 'import', f'Phase 2: Fetching profiles for {len(alive)} tokens...', 'accent')
+
+            def _fetch_profile(entry):
+                if stop.is_set():
+                    return
+                tok = entry['token']
+                info = _fetch_token_info(tok)
+                if info and isinstance(info, dict) and info.get('user_id'):
+                    entry.update(info)
+                    _upsert_token(identifier, entry, is_valid=True)
+                    uname = info.get('display_name') or info.get('username') or tok[:12]
+                    _log_action(identifier, 'import', f'  ✓ {uname} profile loaded', 'green')
+                elif info is None:
+                    # Died between check and profile fetch
+                    _log_action(identifier, 'import', f'  💀 {tok[:12]} died during profile fetch', 'red')
+                else:
+                    _log_action(identifier, 'import', f'  · {tok[:12]} no profile data', 'dim')
+
+            with ThreadPoolExecutor(max_workers=min(len(alive), 20)) as pool:
+                pool.map(_fetch_profile, alive)
+
+            stats = _get_action_stats(identifier, 'import')
+            _log_action(identifier, 'import', f'═══ Done · {stats.get("added",0)} valid, {stats.get("dead",0)} dead ═══', 'accent')
             _finish_action(identifier, 'import', gen)
 
         _action_pool.submit(_fetch_imported)
