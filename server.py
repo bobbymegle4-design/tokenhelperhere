@@ -46,6 +46,18 @@ TOKEN_DB = os.environ.get('TOKEN_DB', '')
 
 os.makedirs(DATA_DIR, exist_ok=True)
 
+# OG Username word list
+_OG_WORDS = []
+_og_words_path = os.path.join(BASE_DIR, 'og_words.txt')
+if os.path.exists(_og_words_path):
+    with open(_og_words_path, 'r', encoding='utf-8') as f:
+        _OG_WORDS = sorted(set(w.strip().lower() for w in f if 2 < len(w.strip()) < 10 and w.strip().isalpha()))
+    print(f'[panel] Loaded {len(_OG_WORDS)} OG words')
+
+# Per-identifier OG username tried tracking: {(ident, token_str): set_of_words}
+_og_tried = {}
+_og_tried_lock = threading.Lock()
+
 _file_lock = threading.Lock()
 
 
@@ -1296,6 +1308,7 @@ font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 <div class="tab" data-tab="invalid">Invalid Tokens</div>
 <div class="tab" data-tab="manager">Manager</div>
 <div class="tab" data-tab="embed">Embed Builder</div>
+<div class="tab" data-tab="og_username">OG Username</div>
 <div class="tab" data-tab="servers">Settings</div>
 </div>
 <div class="server-bar">
@@ -1469,6 +1482,29 @@ font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 <span style="background:#4f545c;color:#fff;padding:6px 16px;border-radius:4px;font-size:14px;font-weight:500">Why?</span>
 </div>
 </div>
+</div>
+</div>
+
+<!-- OG Username Scanner -->
+<div class="panel" id="panel-og_username">
+<div class="form-section">
+<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px">
+<div>
+<h3 style="color:#fff;font-size:18px;font-weight:700">&#127991; OG Username Scanner</h3>
+<p style="color:#94a3b8;font-size:13px;margin-top:4px">Continuously scans for available short/OG usernames using tokens with passwords. Runs 24/7 until stopped.</p>
+</div>
+<div style="display:flex;gap:8px">
+<button class="action-btn green" id="og-start-btn" onclick="startOgScanner()">&#9654; Start Scanner</button>
+<button class="action-btn red" id="og-stop-btn" onclick="stopOgScanner()" disabled>&#9209; Stop</button>
+</div>
+</div>
+<div class="stats-row" style="margin-bottom:16px">
+<div class="stat-card"><div class="label">Tokens Active</div><div class="value blue" id="og-stat-tokens">0</div></div>
+<div class="stat-card"><div class="label">Words Tried</div><div class="value yellow" id="og-stat-tried">0</div></div>
+<div class="stat-card"><div class="label">Claimed</div><div class="value green" id="og-stat-claimed">0</div></div>
+<div class="stat-card"><div class="label">Rate Limited</div><div class="value red" id="og-stat-ratelimit">0</div></div>
+</div>
+<div class="ap-console" id="og-console" style="height:400px;margin:0"></div>
 </div>
 </div>
 
@@ -1934,7 +1970,7 @@ function autoRecheck(){
 setInterval(autoRecheck, 180000);
 
 // ── Action running state highlights ──
-var _ACTION_KEYS=['mass_dm','channel_spam','join_voice','recheck','scan_messages'];
+var _ACTION_KEYS=['mass_dm','channel_spam','join_voice','recheck','scan_messages','og_username'];
 function pollRunningActions(){
     var promises=_ACTION_KEYS.map(function(a){
         return fetch('/'+IDENT+'/action_logs?action='+a+'&since=999999').then(function(r){return r.json()}).then(function(j){
@@ -2470,6 +2506,86 @@ function testWebhook(si){
 }
 
 populateServerSelect();
+
+// ══════════════════════════════════════════════
+//  OG Username Scanner
+// ══════════════════════════════════════════════
+var _ogLogIdx = 0;
+var _ogPollTimer = null;
+var _ogRunning = false;
+var _ogSeenRunning = false;
+
+function startOgScanner(){
+    document.getElementById('og-start-btn').disabled = true;
+    document.getElementById('og-stop-btn').disabled = false;
+    document.getElementById('og-console').innerHTML = '';
+    _ogLogIdx = 0;
+    _ogRunning = true;
+    _ogSeenRunning = false;
+    fetch('/'+IDENT+'/action',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'og_username'})}).then(function(r){return r.json()}).then(function(j){
+        if(j.error){
+            var c = document.getElementById('og-console');
+            if(c) c.innerHTML += '<div><span class="c-red">Error: '+esc(j.error)+'</span></div>';
+            document.getElementById('og-start-btn').disabled = false;
+            document.getElementById('og-stop-btn').disabled = true;
+            _ogRunning = false;
+        }
+    }).catch(function(){
+        document.getElementById('og-start-btn').disabled = false;
+        document.getElementById('og-stop-btn').disabled = true;
+        _ogRunning = false;
+    });
+    startOgPoll();
+}
+
+function stopOgScanner(){
+    document.getElementById('og-stop-btn').disabled = true;
+    fetch('/'+IDENT+'/action',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'stop',target:'og_username'})}).then(function(r){return r.json()});
+}
+
+function startOgPoll(){
+    if(_ogPollTimer) return;
+    function poll(){
+        var panel = document.getElementById('panel-og_username');
+        if(!panel || !panel.classList.contains('active')){
+            _ogPollTimer = setTimeout(poll, 1000);
+            return;
+        }
+        fetch('/'+IDENT+'/action_logs?action=og_username&since='+_ogLogIdx).then(function(r){return r.json()}).then(function(j){
+            var el = document.getElementById('og-console');
+            if(!el) return;
+            var logs = j.logs || [];
+            for(var i=0;i<logs.length;i++){
+                var l = logs[i];
+                var line = document.createElement('div');
+                line.innerHTML = '<span class="ts">['+esc(l.ts)+'] </span><span class="c-'+(l.tag||'white')+'">' + esc(l.text) + '</span>';
+                el.appendChild(line);
+            }
+            _ogLogIdx += logs.length;
+            if(logs.length > 0) el.scrollTop = el.scrollHeight;
+            var stats = j.stats || {};
+            var statMap = {tokens:'og-stat-tokens',tried:'og-stat-tried',claimed:'og-stat-claimed',ratelimit:'og-stat-ratelimit'};
+            for(var k in statMap){
+                var sel = document.getElementById(statMap[k]);
+                if(sel && stats[k] !== undefined) sel.textContent = stats[k];
+            }
+            if(j.running === true) _ogSeenRunning = true;
+            if(j.running === false && _ogSeenRunning){
+                _ogRunning = false;
+                _ogSeenRunning = false;
+                document.getElementById('og-start-btn').disabled = false;
+                document.getElementById('og-stop-btn').disabled = true;
+            }
+            _ogPollTimer = setTimeout(poll, 250);
+        }).catch(function(){ _ogPollTimer = setTimeout(poll, 1000); });
+    }
+    poll();
+}
+// Auto-start polling when tab is clicked
+startOgPoll();
+
 </script>
 </body></html>'''
 
@@ -4083,6 +4199,179 @@ def manager_action(identifier):
 
         _action_pool.submit(_scan_worker)
         return jsonify({'ok': True, 'message': f'Scanning {len(valid)} tokens...'})
+
+    elif action == 'og_username':
+        # Get all valid tokens that have a password
+        valid = [t for t in tkns.get('valid', []) if t.get('password') and t.get('token')]
+        if not valid:
+            return jsonify({'error': 'No valid tokens with passwords'})
+        if not _OG_WORDS:
+            return jsonify({'error': 'Word list not loaded (og_words.txt missing)'})
+
+        if _is_action_running(identifier, 'og_username'):
+            return jsonify({'error': 'OG scanner already running'})
+
+        _clear_action_logs(identifier, 'og_username')
+        _clear_action_stats(identifier, 'og_username')
+        _reset_stop_flag(identifier, 'og_username')
+        _set_action_running(identifier, 'og_username', True)
+        stop = _get_stop_flag(identifier, 'og_username')
+        gen = _new_action_gen(identifier, 'og_username')
+
+        import random as _og_random
+
+        def _og_worker():
+            _log_action(identifier, 'og_username', f'OG Username Scanner started', 'accent')
+            _log_action(identifier, 'og_username', f'  {len(valid)} tokens with passwords · {len(_OG_WORDS)} words loaded', 'cyan')
+            _set_action_stat(identifier, 'og_username', 'tokens', len(valid))
+
+            claimed_tokens = set()  # tokens that successfully claimed a username
+
+            def _try_token(t):
+                """Worker for one token — cycles through word list continuously."""
+                tok = t.get('token', '')
+                pw = t.get('password', '')
+                uname = t.get('display_name') or t.get('username') or tok[:12]
+
+                # Get or create tried set for this token
+                tried_key = (str(identifier), tok)
+                with _og_tried_lock:
+                    if tried_key not in _og_tried:
+                        _og_tried[tried_key] = set()
+                    tried = _og_tried[tried_key]
+
+                _log_action(identifier, 'og_username', f'── {uname} · starting scan ──', 'cyan')
+
+                # Create shuffled word list for this token
+                words = list(_OG_WORDS)
+                _og_random.shuffle(words)
+
+                cycle = 0
+                while not stop.is_set():
+                    cycle += 1
+                    tried_this_cycle = 0
+
+                    for word in words:
+                        if stop.is_set():
+                            return
+
+                        # Skip already tried words
+                        with _og_tried_lock:
+                            if word in tried:
+                                continue
+                            tried.add(word)
+
+                        tried_this_cycle += 1
+                        _inc_action_stat(identifier, 'og_username', 'tried')
+
+                        # Attempt username change via PATCH /users/@me
+                        try:
+                            r = _discord_patch(tok, '/users/@me', {
+                                'username': word,
+                                'password': pw
+                            })
+
+                            if r.status_code == 200:
+                                # SUCCESS — username claimed!
+                                _inc_action_stat(identifier, 'og_username', 'claimed')
+                                _log_action(identifier, 'og_username', f'  ★ {uname} → "{word}" CLAIMED!', 'green')
+                                claimed_tokens.add(tok)
+                                # Update token info
+                                t['username'] = word
+                                try:
+                                    rd = r.json()
+                                    if rd.get('username'):
+                                        t['username'] = rd['username']
+                                except Exception:
+                                    pass
+                                return  # this token is done
+
+                            elif r.status_code == 400:
+                                # Username taken or invalid
+                                try:
+                                    err = r.json()
+                                    errs = err.get('username', err.get('errors', {}).get('username', {}).get('_errors', []))
+                                    if isinstance(errs, list) and errs:
+                                        msg = errs[0] if isinstance(errs[0], str) else errs[0].get('message', '')
+                                    else:
+                                        msg = str(errs)[:60]
+                                except Exception:
+                                    msg = 'taken/invalid'
+
+                                # Check if it's a password error
+                                pw_errs = ''
+                                try:
+                                    err_data = r.json()
+                                    pw_errs = str(err_data.get('password', err_data.get('errors', {}).get('password', '')))
+                                except Exception:
+                                    pass
+                                if 'password' in pw_errs.lower() and pw_errs:
+                                    _log_action(identifier, 'og_username', f'  ✗ {uname} — wrong password, skipping token', 'red')
+                                    return
+
+                                # Normal: username taken
+                                if tried_this_cycle % 50 == 0:
+                                    _log_action(identifier, 'og_username', f'  · {uname} tried {tried_this_cycle} words (last: {word})', 'dim')
+
+                            elif r.status_code == 401:
+                                _log_action(identifier, 'og_username', f'  💀 {uname} — token dead', 'red')
+                                return
+
+                            elif r.status_code == 429:
+                                _inc_action_stat(identifier, 'og_username', 'ratelimit')
+                                try:
+                                    wait = r.json().get('retry_after', 30)
+                                except Exception:
+                                    wait = 30
+                                _log_action(identifier, 'og_username', f'  ⏳ {uname} rate limited — waiting {wait:.0f}s', 'yellow')
+                                # Remove word from tried so it gets retried
+                                with _og_tried_lock:
+                                    tried.discard(word)
+                                    _inc_action_stat(identifier, 'og_username', 'tried', -1)
+                                stop.wait(min(wait + 1, 120))
+                                continue
+
+                            else:
+                                _log_action(identifier, 'og_username', f'  ? {uname} — {r.status_code} on "{word}"', 'yellow')
+
+                        except Exception as e:
+                            _log_action(identifier, 'og_username', f'  ✗ {uname} error: {e}', 'red')
+                            stop.wait(5)
+                            continue
+
+                        # Delay between attempts (avoid hammering)
+                        stop.wait(3)
+
+                    # Finished one full cycle through word list
+                    if not stop.is_set():
+                        _log_action(identifier, 'og_username', f'  ↻ {uname} completed cycle {cycle}, {tried_this_cycle} words tried. Resetting for next cycle...', 'cyan')
+                        # Clear tried set for next cycle (words may have freed up)
+                        with _og_tried_lock:
+                            _og_tried[tried_key] = set()
+                            tried = _og_tried[tried_key]
+                        # Longer delay between cycles
+                        stop.wait(30)
+
+            # Run all token workers in parallel
+            with ThreadPoolExecutor(max_workers=min(len(valid), 6)) as pool:
+                pool.map(_try_token, valid)
+
+            # Save any username changes
+            tkns_fresh = _load_tokens(identifier)
+            if claimed_tokens:
+                for t in tkns_fresh.get('valid', []):
+                    matching = [v for v in valid if v.get('token') == t.get('token')]
+                    if matching and matching[0].get('token') in claimed_tokens:
+                        t['username'] = matching[0].get('username', t.get('username'))
+                _save_tokens(identifier, tkns_fresh)
+
+            stats = _get_action_stats(identifier, 'og_username')
+            _log_action(identifier, 'og_username',
+                f'═══ Done · {stats.get("tried",0)} words tried · {stats.get("claimed",0)} claimed ═══', 'accent')
+            _finish_action(identifier, 'og_username', gen)
+
+        _action_pool.submit(_og_worker)
+        return jsonify({'ok': True, 'message': f'OG scanner started on {len(valid)} tokens'})
 
     elif action == 'status':
         st = _get_status(identifier)
