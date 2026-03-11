@@ -3679,7 +3679,17 @@ def manager_action(identifier):
                         continue
                     uname = t.get('display_name') or t.get('username') or tok[:12]
                     try:
-                        r = _discord_get(tok, f'/guilds/{guild_id}/channels')
+                        for _retry in range(3):
+                            r = _discord_get(tok, f'/guilds/{guild_id}/channels')
+                            if r.status_code == 429:
+                                try:
+                                    wait = r.json().get('retry_after', 3)
+                                except Exception:
+                                    wait = 3
+                                _log_action(identifier, 'join_voice', f'  [{uname}] 429, waiting {wait:.1f}s...', 'yellow')
+                                time.sleep(wait + 0.5)
+                                continue
+                            break
                         if r.status_code == 200:
                             chs = r.json()
                             vcs = [c for c in chs if c.get('type') in (2, 13)]
@@ -3690,12 +3700,15 @@ def manager_action(identifier):
                                 break
                             else:
                                 _log_action(identifier, 'join_voice', f'  [{uname}] 200 but no voice channels, trying next...', 'dim')
+                                time.sleep(0.5)
                                 continue
                         elif r.status_code in (401, 403):
                             _log_action(identifier, 'join_voice', f'  [{uname}] {r.status_code}, trying next...', 'dim')
+                            time.sleep(0.5)
                             continue
                         else:
                             _log_action(identifier, 'join_voice', f'  [{uname}] {r.status_code}', 'red')
+                            time.sleep(0.5)
                             continue
                     except Exception:
                         continue
