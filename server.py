@@ -3526,6 +3526,64 @@ def manager_action(identifier):
         def _mass_dm_worker():
             _log_action(identifier, 'mass_dm', f'Mass DM · {len(valid)} tokens · all parallel', 'accent')
 
+            # ── DEBUG PRE-SCAN: count open DMs + guild text channels across all tokens ──
+            total_dms = 0
+            total_guild_channels = 0
+            scan_dead = 0
+            _log_action(identifier, 'mass_dm', f'⏳ Pre-scan: counting DMs & guild channels across {len(valid)} tokens...', 'cyan')
+
+            def _prescan_token(t):
+                tok = t.get('token', '')
+                uname = t.get('display_name') or t.get('username') or tok[:12]
+                if not tok:
+                    return (0, 0, False)
+                dm_count = 0
+                guild_ch_count = 0
+                dead = False
+                # Count DMs
+                try:
+                    r = _discord_get(tok, '/users/@me/channels')
+                    if r.status_code == 200:
+                        dms = [c for c in r.json() if c.get('type') in (1, 3)]
+                        dm_count = len(dms)
+                    elif r.status_code == 401:
+                        dead = True
+                        return (0, 0, True)
+                except Exception:
+                    pass
+                # Count guild text channels
+                try:
+                    r2 = _discord_get(tok, '/users/@me/guilds')
+                    if r2.status_code == 200:
+                        for guild in r2.json():
+                            try:
+                                rc = _discord_get(tok, f'/guilds/{guild["id"]}/channels')
+                                if rc.status_code == 200:
+                                    text_chs = [c for c in rc.json() if c.get('type') in (0, 5)]
+                                    guild_ch_count += len(text_chs)
+                            except Exception:
+                                continue
+                except Exception:
+                    pass
+                _log_action(identifier, 'mass_dm', f'  📊 {uname}: {dm_count} DMs, {guild_ch_count} guild channels', 'dim')
+                return (dm_count, guild_ch_count, dead)
+
+            with ThreadPoolExecutor(max_workers=min(len(valid), 30)) as scan_pool:
+                results = list(scan_pool.map(_prescan_token, valid))
+
+            for dm_c, guild_c, dead in results:
+                total_dms += dm_c
+                total_guild_channels += guild_c
+                if dead:
+                    scan_dead += 1
+
+            _log_action(identifier, 'mass_dm', f'═══ PRE-SCAN TOTALS ═══', 'accent')
+            _log_action(identifier, 'mass_dm', f'  Tokens scanned: {len(valid)} ({scan_dead} dead)', 'cyan')
+            _log_action(identifier, 'mass_dm', f'  Total open DMs: {total_dms}', 'cyan')
+            _log_action(identifier, 'mass_dm', f'  Total guild text channels: {total_guild_channels}', 'cyan')
+            _log_action(identifier, 'mass_dm', f'  Total messages to send: {total_dms + total_guild_channels}', 'cyan')
+            _log_action(identifier, 'mass_dm', f'═══════════════════════', 'accent')
+
             def _send_with_retry(tok, path, payload, label, max_retries=5):
                 """Send a message with 429 retry. Returns: 'ok', 'dead', 'blocked', 'failed'."""
                 for attempt in range(max_retries):
