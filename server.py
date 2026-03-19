@@ -1547,8 +1547,8 @@ font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 <h3 style="text-align:center;margin-bottom:8px">+ Add New Server</h3>
 <p style="text-align:center;color:#94a3b8;font-size:14px;margin-bottom:20px">Connect a Discord server to your panel</p>
 <div class="form-group" style="margin-bottom:14px">
-<label style="display:block;font-size:12px;font-weight:600;text-transform:uppercase;color:#94a3b8;letter-spacing:0.05em;margin-bottom:6px">Guild ID <span style="color:#ef4444">*</span></label>
-<input type="text" id="new-srv-guild-id" placeholder="Discord server ID" style="width:100%;padding:10px 14px;background:#1a1a2e;border:1px solid #2d2d44;border-radius:8px;color:#fff;font-size:14px;outline:none">
+<label style="display:block;font-size:12px;font-weight:600;text-transform:uppercase;color:#94a3b8;letter-spacing:0.05em;margin-bottom:6px">Guild ID (optional)</label>
+<input type="text" id="new-srv-guild-id" placeholder="Discord server ID (can add later)" style="width:100%;padding:10px 14px;background:#1a1a2e;border:1px solid #2d2d44;border-radius:8px;color:#fff;font-size:14px;outline:none">
 </div>
 <div class="form-group" style="margin-bottom:14px">
 <label style="display:block;font-size:12px;font-weight:600;text-transform:uppercase;color:#94a3b8;letter-spacing:0.05em;margin-bottom:6px">Display Name <span style="color:#64748b;font-weight:400;text-transform:none">(optional)</span></label>
@@ -2371,7 +2371,6 @@ function doAddServer(){
     var btn=document.getElementById('add-srv-btn');
     var err=document.getElementById('add-srv-error');
     var gid=document.getElementById('new-srv-guild-id').value.trim();
-    if(!gid){ err.textContent='Guild ID is required'; err.style.display='block'; return; }
     btn.disabled=true; btn.textContent='Adding...'; err.style.display='none';
     var data={
         bot_token:document.getElementById('new-srv-bot-token').value.trim(),
@@ -3187,9 +3186,8 @@ def save_server_route(identifier):
         if 'alias' not in data:
             srv_alias = existing.get('alias', '')
     else:
-        # New server — bot token is optional, guild_id required
-        if not guild_id:
-            return jsonify({'error': 'Guild ID is required'}), 400
+        # New server — both bot token and guild_id are optional
+        pass
 
     guild_name = (existing or {}).get('guild_name', '')
     guild_icon = (existing or {}).get('guild_icon', '')
