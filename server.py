@@ -3571,6 +3571,8 @@ def manager_action(identifier):
                 backoff = 5
                 max_backoff = 120
                 was_connected = False
+                fail_count = 0
+                max_initial_failures = 3  # give up after 3 fails if never connected
 
                 while not stop.is_set():
                     ws = None
@@ -3621,6 +3623,11 @@ def manager_action(identifier):
                             try: ws.close()
                             except: pass
                             if not was_connected:
+                                fail_count += 1
+                                if fail_count >= max_initial_failures:
+                                    _inc_action_stat(identifier, 'join_voice', 'failed')
+                                    _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} not in guild / no access — skipping', 'red')
+                                    return
                                 _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} READY timeout, retrying in {backoff}s...', 'red')
                             stop.wait(backoff)
                             backoff = min(backoff * 2, max_backoff)
@@ -3654,6 +3661,11 @@ def manager_action(identifier):
                             try: ws.close()
                             except: pass
                             if not was_connected:
+                                fail_count += 1
+                                if fail_count >= max_initial_failures:
+                                    _inc_action_stat(identifier, 'join_voice', 'failed')
+                                    _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} not in guild / no access — skipping', 'red')
+                                    return
                                 _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} VC join not confirmed, retrying in {backoff}s...', 'red')
                             stop.wait(backoff)
                             backoff = min(backoff * 2, max_backoff)
@@ -3719,7 +3731,14 @@ def manager_action(identifier):
                             except: pass
                             return
                         if not was_connected:
-                            _inc_action_stat(identifier, 'join_voice', 'failed')
+                            fail_count += 1
+                            if fail_count >= max_initial_failures:
+                                _inc_action_stat(identifier, 'join_voice', 'failed')
+                                _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname} not in guild / no access — skipping', 'red')
+                                try:
+                                    if ws: ws.close()
+                                except: pass
+                                return
                         _log_action(identifier, 'join_voice', f'  [{idx}] ✗ {uname}: {e}, reconnecting in {backoff}s...', 'red')
                         try:
                             if ws: ws.close()
